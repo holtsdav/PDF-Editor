@@ -294,6 +294,64 @@ test('classic index chains reject invalid previous pointers and preserve newest 
   assert.deepEqual(file.originals, []);
 });
 
+test('zero-offset placeholders allow safe edits but cannot hide referenced objects', async () => {
+  const pdf = await PDFDocument.create();
+  const page = pdf.addPage([600, 800]);
+  const contents = pdf.context.register(pdf.context.flateStream(''));
+  page.node.addContentStream(contents);
+  page.drawText('Anonymous page content', { x: 30, y: 740 });
+  const field = pdf.getForm().createTextField('Index answer');
+  field.setText('Original answer');
+  field.addToPage(page, { x: 30, y: 600, width: 180, height: 30 });
+  const retired = pdf.context.register(pdf.context.obj({ Retired: true }));
+  const unused = pdf.context.nextRef();
+  const original = await pdf.save({ useObjectStreams: false });
+  const updateIndex = (numbers: number[]) => {
+    const entries = numbers.map((number) => `${number} 1\n0000000000 00000 n \n`).join('');
+    return append(
+      original,
+      `\nxref\n${entries}trailer\n<< /Size ${pdf.context.largestObjectNumber + 1} /Root ${pdf.context.trailerInfo.Root!.toString()} /Prev ${xrefOffset(original)} >>\nstartxref\n${original.length + 1}\n%%EOF\n`,
+    );
+  };
+  const seed = updateIndex([retired.objectNumber, unused.objectNumber]);
+  const file = memory(seed);
+  const session = await TextSession.open(file.store, font);
+  assert.equal(session.snapshot.fields[0]!.value, 'Original answer');
+  await session.saveWhenIdle();
+  assert.equal(file.writes(), 0);
+  assert.deepEqual(file.bytes(), seed);
+  session.setValue('Index answer', 'Changed answer');
+  await session.save();
+  assert.deepEqual(file.originals[0], seed);
+  const reopened = await TextSession.open(file.store, font);
+  assert.equal(reopened.snapshot.fields[0]!.value, 'Changed answer');
+  assert.equal((await loadPdfDocument(file.bytes())).context.lookup(retired), undefined);
+  const task = getDocument({ data: file.bytes().slice(), standardFontDataUrl });
+  try {
+    const first = await (await task.promise).getPage(1);
+    assert(
+      (await first.getTextContent()).items.some(
+        (item) => 'str' in item && item.str === 'Anonymous page content',
+      ),
+    );
+    assert(
+      (await first.getAnnotations()).some(
+        (item) =>
+          item.fieldName === 'Index answer' &&
+          item.fieldValue === 'Changed answer' &&
+          item.hasAppearance,
+      ),
+    );
+  } finally {
+    await task.destroy();
+  }
+
+  const invalid = memory(updateIndex([contents.objectNumber]));
+  await assert.rejects(TextSession.open(invalid.store, font), /missing object that is still in use/);
+  assert.equal(invalid.writes(), 0);
+  assert.deepEqual(invalid.originals, []);
+});
+
 test('a first-page classic table can index later objects and follow a forward Prev link as in linearized layouts', async () => {
   const pdf = await PDFDocument.create();
   const page = pdf.addPage([600, 800]);
