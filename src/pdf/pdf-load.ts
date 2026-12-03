@@ -1,4 +1,5 @@
 import {
+  PDFArray,
   PDFContext,
   PDFDict,
   PDFDocument,
@@ -288,6 +289,35 @@ function readIndexedObject(
   return object;
 }
 
+/** A zero-offset placeholder is harmless only if no loaded object depends on it. */
+function validateMissingIndexedObjects(context: PDFContext, missing: Set<number>): void {
+  if (missing.size === 0) {
+    return;
+  }
+  const pending = Object.values(context.trailerInfo);
+  for (const [, object] of context.enumerateIndirectObjects()) {
+    pending.push(object);
+  }
+  while (pending.length > 0) {
+    const object = pending.pop();
+    if (object instanceof PDFRef && missing.has(object.objectNumber)) {
+      throw new Error('The PDF index points to a missing object that is still in use.');
+    }
+    // Visit direct values only. Indirect objects are already in the list and may form cycles.
+    if (object instanceof PDFDict) {
+      for (const value of object.values()) {
+        pending.push(value);
+      }
+    } else if (object instanceof PDFArray) {
+      for (const value of object.asArray()) {
+        pending.push(value);
+      }
+    } else if (object instanceof PDFStream) {
+      pending.push(object.dict);
+    }
+  }
+}
+
 /** Build only indexed objects; obsolete compressed payloads remain opaque on later saves. */
 function loadIndexedObjects(pdf: PDFDocument, bytes: Uint8Array, index: ClassicIndex): void {
   const context = pdf.context;
@@ -303,7 +333,14 @@ function loadIndexedObjects(pdf: PDFDocument, bytes: Uint8Array, index: ClassicI
   const activeEntries = [...index.entries]
     .filter(([, entry]) => entry.active)
     .sort((a, b) => a[1].offset - b[1].offset);
+  const missing = new Set<number>();
   for (const [number, entry] of activeEntries) {
+    // Some writers mark unused slots as in use at byte zero. Keep the newest entry
+    // authoritative so an older object with that number stays superseded.
+    if (entry.offset === 0) {
+      missing.add(number);
+      continue;
+    }
     const object = readIndexedObject(bytes, context, number, entry);
     if (
       object instanceof PDFStream &&
@@ -318,6 +355,7 @@ function loadIndexedObjects(pdf: PDFDocument, bytes: Uint8Array, index: ClassicI
     Info: inheritedTrailerValue(index.trailers, 'Info'),
     ID: inheritedTrailerValue(index.trailers, 'ID'),
   };
+  validateMissingIndexedObjects(context, missing);
 }
 
 function populateCatalog(pdf: PDFDocument): void {
