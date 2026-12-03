@@ -347,7 +347,10 @@ test('zero-offset placeholders allow safe edits but cannot hide referenced objec
   }
 
   const invalid = memory(updateIndex([contents.objectNumber]));
-  await assert.rejects(TextSession.open(invalid.store, font), /missing object that is still in use/);
+  await assert.rejects(
+    TextSession.open(invalid.store, font),
+    /missing object that is still in use/,
+  );
   assert.equal(invalid.writes(), 0);
   assert.deepEqual(invalid.originals, []);
 });
