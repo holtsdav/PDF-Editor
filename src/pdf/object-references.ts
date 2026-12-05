@@ -32,6 +32,9 @@ export function referencedObjects(pdf: PDFDocument, roots: (PDFObject | undefine
 
 /** Only reclaim replaced appearances; preserve every still-referenced object. */
 export function pruneReplacedObjects(pdf: PDFDocument, replaced: Set<PDFRef>): void {
+  if (!replaced.size) {
+    return;
+  }
   const trailer = pdf.context.trailerInfo;
   const live = referencedObjects(pdf, [
     pdf.catalog,

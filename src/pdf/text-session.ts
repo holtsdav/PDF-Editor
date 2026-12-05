@@ -1,4 +1,4 @@
-import { FIELD_PREFIX, readTextPdf, renderTextPdf, writeTextPdf } from './text-engine.ts';
+import { FIELD_PREFIX, readTextPdf, renderTextPdf, writeTextPdfResult } from './text-engine.ts';
 import type {
   AddedField,
   BoxUpdate,
@@ -6,6 +6,7 @@ import type {
   TextChanges,
   TextField,
   TextSnapshot,
+  WrittenTextPdf,
 } from './text-engine.ts';
 import { hash } from './recovery.ts';
 import { validColor, validSpacing, spacedWidth, textGraphemes } from './text-format.ts';
@@ -22,6 +23,8 @@ import type { FontFamily } from './text-format.ts';
 import { wrapText } from './wrap-text.ts';
 
 const MAX_HISTORY_ENTRIES = 50;
+export const AUTOSAVE_IDLE_MS = 1500;
+export const AUTOSAVE_CHECKPOINT_MS = 15_000;
 
 export interface PdfStore {
   draft?: {
@@ -82,7 +85,70 @@ export interface PdfDraft {
 }
 export type SaveStatus = 'saved' | 'unsaved' | 'saving' | 'error' | 'conflict';
 export function equalBytes(a: Uint8Array, b: Uint8Array): boolean {
-  return a.length === b.length && a.every((value, index) => value === b[index]);
+  if (a === b) {
+    return true;
+  }
+  if (a.length !== b.length) {
+    return false;
+  }
+  let offset = 0;
+  if (a.byteOffset % 4 === 0 && b.byteOffset % 4 === 0) {
+    const words = Math.floor(a.length / 4);
+    const a32 = new Uint32Array(a.buffer, a.byteOffset, words);
+    const b32 = new Uint32Array(b.buffer, b.byteOffset, words);
+    for (let i = 0; i < words; i++) {
+      if (a32[i] !== b32[i]) {
+        return false;
+      }
+    }
+    offset = words * 4;
+  }
+  for (let i = offset; i < a.length; i++) {
+    if (a[i] !== b[i]) {
+      return false;
+    }
+  }
+  return true;
+}
+function sameStrokes(a: InkStroke[], b: InkStroke[]): boolean {
+  if (a.length !== b.length) {
+    return false;
+  }
+  for (let i = 0; i < a.length; i++) {
+    const left = a[i]!;
+    const right = b[i]!;
+    if (left === right) {
+      continue;
+    }
+    if (
+      left.id !== right.id ||
+      left.page !== right.page ||
+      left.kind !== right.kind ||
+      left.width !== right.width ||
+      left.opacity !== right.opacity ||
+      left.readOnly !== right.readOnly ||
+      left.hidden !== right.hidden ||
+      left.color[0] !== right.color[0] ||
+      left.color[1] !== right.color[1] ||
+      left.color[2] !== right.color[2] ||
+      left.rect[0] !== right.rect[0] ||
+      left.rect[1] !== right.rect[1] ||
+      left.rect[2] !== right.rect[2] ||
+      left.rect[3] !== right.rect[3] ||
+      left.points.length !== right.points.length
+    ) {
+      return false;
+    }
+    for (let j = 0; j < left.points.length; j++) {
+      if (
+        left.points[j]![0] !== right.points[j]![0] ||
+        left.points[j]![1] !== right.points[j]![1]
+      ) {
+        return false;
+      }
+    }
+  }
+  return true;
 }
 const emptyChanges = (): TextChanges => ({
   values: new Map(),
@@ -112,14 +178,16 @@ export class TextSession {
   private changes: TextChanges = emptyChanges();
   private undoHistory: UndoEntry[] = [];
   private inkAction?: InkStroke[];
+  private inkActionChanged = false;
   private inkOwner?: object;
   private redoHistory: UndoEntry[] = [];
   private seedStrokeIds = new Set<string>();
   private draftQueue: Promise<void> = Promise.resolve();
-  private candidate?: { revision: number; bytes: Uint8Array };
+  private candidate?: { revision: number; result: WrittenTextPdf };
   private revision = 0;
   private savedRevision = 0;
   private draftRevision = -1;
+  private lastDraft?: { baseline: Uint8Array; bytes: Uint8Array };
   get drafted(): boolean {
     return this.dirty && this.draftRevision === this.revision;
   }
@@ -127,6 +195,15 @@ export class TextSession {
   private listeners = new Set<() => void>();
   private writing = false;
   private interactions = new InteractionGate();
+  private activeGestures = 0;
+  private autosaveViews: ((error: unknown) => void)[] = [];
+  private autosaveTimer?: ReturnType<typeof globalThis.setTimeout>;
+  private autosavePending = false;
+  private autosaveDelayMs = AUTOSAVE_IDLE_MS;
+  private autosaveCheckpointMs = AUTOSAVE_CHECKPOINT_MS;
+  private firstPendingAt?: number;
+  private lastCheckpointAt?: number;
+  private autoCheckpointing = false;
   private editEpoch = 0;
   private waitingForInteraction = false;
   private textEditors = new Map<string, number>();
@@ -198,6 +275,9 @@ export class TextSession {
       await readTextPdf(draft?.bytes ?? bytes),
     );
     session.baseline = bytes.slice();
+    if (draft) {
+      session.lastDraft = { baseline: session.baseline, bytes: draft.bytes.slice() };
+    }
     if (draft && !equalBytes(bytes, draft.bytes)) {
       session.revision = 1;
       session.draftRevision = 1;
@@ -686,7 +766,8 @@ export class TextSession {
       return false;
     }
     if (!this.inkAction) {
-      this.inkAction = structuredClone(this.snapshot.strokes);
+      this.inkAction = [...this.snapshot.strokes];
+      this.inkActionChanged = false;
       this.inkOwner = owner;
     }
     return true;
@@ -696,16 +777,18 @@ export class TextSession {
       return;
     }
     const before = this.inkAction;
+    const changed = this.inkActionChanged;
     this.inkAction = undefined;
+    this.inkActionChanged = false;
     this.inkOwner = undefined;
-    if (!before || JSON.stringify(before) === JSON.stringify(this.snapshot.strokes)) {
+    if (!before || !changed || sameStrokes(before, this.snapshot.strokes)) {
       return;
     }
     if (cancel) {
       this.restoreInk(before);
     } else {
       this.redoHistory = [];
-      this.pushUndoEntry({ kind: 'ink', strokes: before });
+      this.pushUndoEntry({ kind: 'ink', strokes: structuredClone(before) });
       this.notify();
     }
   }
@@ -735,6 +818,9 @@ export class TextSession {
       return;
     }
     this.rememberInk(owner);
+    if (this.inkAction) {
+      this.inkActionChanged = true;
+    }
     const points = stroke.points.map(([x, y]) => [x + dx, y + dy] as Point);
     const next = { ...stroke, points, rect: strokeBounds(points, stroke.width, b) };
     this.snapshot.strokes[index] = next;
@@ -764,6 +850,9 @@ export class TextSession {
       return;
     }
     this.rememberInk(owner);
+    if (this.inkAction) {
+      this.inkActionChanged = true;
+    }
     this.snapshot.strokes[index] = next;
     this.changes.strokes.set(id, next);
     this.changed();
@@ -1093,6 +1182,9 @@ export class TextSession {
     };
     validateStroke(stroke, bounds);
     this.rememberInk(owner);
+    if (this.inkAction) {
+      this.inkActionChanged = true;
+    }
     this.changes.strokes.set(stroke.id, stroke);
     this.snapshot.strokes.push(stroke);
     this.changed();
@@ -1109,6 +1201,9 @@ export class TextSession {
       throw new Error('This drawing cannot be removed.');
     }
     this.rememberInk(owner);
+    if (this.inkAction) {
+      this.inkActionChanged = true;
+    }
     this.changes.strokes.delete(id);
     if (this.seedStrokeIds.has(id)) {
       this.changes.deletedStrokes.add(id);
@@ -1155,6 +1250,10 @@ export class TextSession {
   }
   /** Verified pending PDF in hidden storage; does not reload the displayed PDF. */
   checkpoint(): Promise<void> {
+    return this.performCheckpoint(false);
+  }
+
+  private performCheckpoint(deferOnGesture: boolean, singlePass = false): Promise<void> {
     const epoch = this.editEpoch;
     const result = this.draftQueue
       .catch(() => {})
@@ -1164,28 +1263,56 @@ export class TextSession {
           epoch !== this.editEpoch ||
           !this.dirty ||
           this.conflicted ||
-          this.replacing
+          this.replacing ||
+          (deferOnGesture && this.activeGestures > 0)
         ) {
           return;
         }
         let revision: number;
         let baseline: Uint8Array;
-        let bytes: Uint8Array;
+        let written: WrittenTextPdf;
         do {
           revision = this.revision;
           baseline = this.baseline;
-          bytes =
+          written =
             this.candidate?.revision === revision
-              ? this.candidate.bytes
-              : await writeTextPdf(this.seed, this.cloneChanges(), this.font);
-          if (epoch !== this.editEpoch || !this.dirty || this.conflicted) {
+              ? this.candidate.result
+              : await writeTextPdfResult(this.seed, this.cloneChanges(), this.font);
+          if (epoch !== this.editEpoch || !this.dirty || this.conflicted || this.replacing) {
             return;
           }
-        } while (revision !== this.revision || baseline !== this.baseline);
-        this.candidate = { revision, bytes };
-        await this.store.draft.write({ baselineHash: await hash(baseline), bytes });
+        } while (
+          !deferOnGesture &&
+          !singlePass &&
+          (revision !== this.revision || baseline !== this.baseline)
+        );
+        if (baseline === this.baseline && revision >= (this.candidate?.revision ?? -1)) {
+          this.candidate = { revision, result: written };
+        }
+        if (
+          baseline !== this.baseline ||
+          revision <= this.savedRevision ||
+          (deferOnGesture && (revision <= this.draftRevision || this.activeGestures > 0))
+        ) {
+          return;
+        }
+        const baselineHash = await hash(baseline);
+        if (
+          epoch !== this.editEpoch ||
+          !this.dirty ||
+          this.conflicted ||
+          this.replacing ||
+          baseline !== this.baseline ||
+          revision <= this.savedRevision ||
+          (deferOnGesture && (revision <= this.draftRevision || this.activeGestures > 0))
+        ) {
+          return;
+        }
+        await this.store.draft.write({ baselineHash, bytes: written.bytes });
+        this.lastDraft = { baseline, bytes: written.bytes };
         if (epoch === this.editEpoch && baseline === this.baseline) {
-          this.draftRevision = revision;
+          this.draftRevision = Math.max(this.draftRevision, revision);
+          this.lastCheckpointAt = Date.now();
         }
         this.notify();
       });
@@ -1193,9 +1320,181 @@ export class TextSession {
     return result;
   }
 
+  private staleDraftBytes(baseline = this.baseline): Uint8Array | undefined {
+    return this.lastDraft &&
+      this.lastDraft.baseline !== baseline &&
+      !equalBytes(this.lastDraft.bytes, baseline)
+      ? this.lastDraft.bytes
+      : undefined;
+  }
+
+  private rebaselineDraftBytes(
+    baseline: Uint8Array,
+    bytes: Uint8Array,
+    epoch?: number,
+    deferOnGesture = false,
+  ): Promise<void> {
+    const result = this.draftQueue
+      .catch(() => {})
+      .then(async () => {
+        if (
+          !this.store.draft ||
+          (epoch !== undefined && epoch !== this.editEpoch) ||
+          baseline !== this.baseline ||
+          this.lastDraft?.bytes !== bytes ||
+          (deferOnGesture && this.activeGestures > 0)
+        ) {
+          return;
+        }
+        const baselineHash = await hash(baseline);
+        if (
+          !this.store.draft ||
+          (epoch !== undefined && epoch !== this.editEpoch) ||
+          baseline !== this.baseline ||
+          this.lastDraft?.bytes !== bytes ||
+          (deferOnGesture && this.activeGestures > 0)
+        ) {
+          return;
+        }
+        await this.store.draft.write({ baselineHash, bytes });
+        this.lastDraft = { baseline, bytes };
+      });
+    this.draftQueue = result;
+    return result;
+  }
+
+  private clearAutosaveTimer(): void {
+    if (this.autosaveTimer !== undefined) {
+      globalThis.clearTimeout(this.autosaveTimer);
+      this.autosaveTimer = undefined;
+    }
+  }
+
+  /** Defer automatic checkpoints and PDF writes while pointer or IME gestures are active. */
+  beginGesture(): () => void {
+    this.activeGestures++;
+    this.clearAutosaveTimer();
+    const releaseInteraction = this.interactions.begin();
+    let released = false;
+    return () => {
+      if (released) {
+        return;
+      }
+      released = true;
+      this.activeGestures = Math.max(0, this.activeGestures - 1);
+      releaseInteraction();
+      if (this.activeGestures === 0 && !this.writing && !this.conflicted && !this.replacing) {
+        const staleDraft = this.staleDraftBytes();
+        if (staleDraft) {
+          void this.rebaselineDraftBytes(this.baseline, staleDraft, this.editEpoch, true).catch(
+            () => {},
+          );
+        }
+      }
+      if (
+        this.activeGestures === 0 &&
+        this.autosavePending &&
+        this.dirty &&
+        (!this.writing || this.waitingForInteraction) &&
+        !this.conflicted &&
+        !this.replacing
+      ) {
+        this.scheduleAutosave(this.autosaveDelayMs, this.autosaveCheckpointMs);
+      }
+    };
+  }
+
+  /** Tie shared autosave timer cleanup to mounted editor surfaces. */
+  attachAutosave(onError: (error: unknown) => void = () => {}): () => void {
+    this.autosaveViews.push(onError);
+    let detached = false;
+    return () => {
+      if (detached) {
+        return;
+      }
+      detached = true;
+      const index = this.autosaveViews.indexOf(onError);
+      if (index >= 0) {
+        this.autosaveViews.splice(index, 1);
+      }
+      if (!this.autosaveViews.length) {
+        this.cancelAutosave();
+      }
+    };
+  }
+
+  cancelAutosave(): void {
+    this.clearAutosaveTimer();
+    this.autosavePending = false;
+  }
+
+  /** Coalesce automatic saves across views and wait for an editing pause. */
+  scheduleAutosave(delayMs = AUTOSAVE_IDLE_MS, checkpointMs = AUTOSAVE_CHECKPOINT_MS): void {
+    this.autosaveDelayMs = delayMs;
+    this.autosaveCheckpointMs = checkpointMs;
+    this.clearAutosaveTimer();
+    if (!this.dirty || this.conflicted || this.replacing) {
+      this.autosavePending = false;
+      return;
+    }
+    this.autosavePending = true;
+    const now = Date.now();
+    this.firstPendingAt ??= now;
+    if (this.activeGestures > 0) {
+      return;
+    }
+    if (
+      !this.writing &&
+      !this.autoCheckpointing &&
+      this.store.draft &&
+      this.draftRevision < this.revision &&
+      now - (this.lastCheckpointAt ?? this.firstPendingAt) >= checkpointMs
+    ) {
+      this.autoCheckpointing = true;
+      void this.performCheckpoint(true)
+        .finally(() => {
+          this.autoCheckpointing = false;
+        })
+        .catch(() => {});
+    }
+    if (this.writing && !this.waitingForInteraction) {
+      return;
+    }
+    this.autosaveTimer = globalThis.setTimeout(() => {
+      this.autosaveTimer = undefined;
+      if (!this.dirty || this.conflicted || this.replacing || this.activeGestures > 0) {
+        return;
+      }
+      if (this.waitingForInteraction) {
+        this.autosavePending = false;
+        this.interactions.flush();
+        return;
+      }
+      if (this.writing) {
+        return;
+      }
+      this.autosavePending = false;
+      void this.queueAutosave().catch((error) => {
+        try {
+          this.autosaveViews.at(-1)?.(error);
+        } catch {
+          /* View error handlers must not produce unhandled rejections. */
+        }
+      });
+    }, delayMs);
+  }
+
+  private queueAutosave(): Promise<void> {
+    const epoch = this.editEpoch;
+    const result = this.queue.catch(() => {}).then(() => this.performSave(undefined, epoch, true));
+    this.queue = result;
+    return result;
+  }
+
   save(): Promise<void> {
     // Explicit Save/Done/close must also release an automatic save already
     // waiting in the queue, otherwise the explicit request would deadlock.
+    this.cancelAutosave();
     this.interactions.flush();
     const epoch = this.editEpoch;
     const result = this.queue.catch(() => {}).then(() => this.performSave(undefined, epoch));
@@ -1275,9 +1574,13 @@ export class TextSession {
 
   /** Reload/restore own the save queue and reject edits until their snapshot is installed. */
   private replaceDocument(operation: () => Promise<void>): Promise<void> {
+    this.cancelAutosave();
+    this.firstPendingAt = undefined;
+    this.lastCheckpointAt = undefined;
     this.editEpoch++;
     this.candidate = undefined;
     this.draftRevision = -1;
+    this.lastDraft = undefined;
     this.replacements++;
     this.interactions.flush();
     this.notify();
@@ -1300,16 +1603,21 @@ export class TextSession {
   }
 
   private reset(bytes: Uint8Array, snapshot: TextSnapshot): void {
+    this.cancelAutosave();
+    this.firstPendingAt = undefined;
+    this.lastCheckpointAt = undefined;
     this.seed = bytes.slice();
     this.baseline = bytes.slice();
     this.snapshot = snapshot;
     this.renderEpoch++;
     this.candidate = undefined;
     this.draftRevision = -1;
+    this.lastDraft = undefined;
     this.changes = emptyChanges();
     this.undoHistory = [];
     this.redoHistory = [];
     this.inkAction = undefined;
+    this.inkActionChanged = false;
     this.inkOwner = undefined;
     this.seedStrokeIds = new Set(snapshot.strokes.map((stroke) => stroke.id));
     this.persistedFieldNames = new Set(snapshot.fields.map((field) => field.name));
@@ -1317,13 +1625,17 @@ export class TextSession {
     this.savedRevision = 0;
   }
 
-  private async performSave(generation?: number, epoch?: number): Promise<void> {
+  private async performSave(generation?: number, epoch?: number, automatic = false): Promise<void> {
     // A queued autosave may follow an explicit commit. A clean document must
     // not wait for focus or change its already-saved status.
     if (epoch !== undefined && epoch !== this.editEpoch) {
       return;
     }
     if (!this.dirty && this.status !== 'conflict') {
+      return;
+    }
+    if (automatic && (this.activeGestures > 0 || this.replacing)) {
+      this.scheduleAutosave(this.autosaveDelayMs, this.autosaveCheckpointMs);
       return;
     }
     if (generation !== undefined) {
@@ -1340,13 +1652,18 @@ export class TextSession {
     if (!this.dirty) {
       return;
     }
+    if (!automatic) {
+      this.cancelAutosave();
+    }
     this.status = 'saving';
     this.error = '';
     this.notify();
     this.writing = true;
+    let deferred = false;
+    let failed = false;
     try {
       let revision: number;
-      let output: Uint8Array;
+      let written: WrittenTextPdf;
       do {
         if (generation !== undefined) {
           await this.waitForInteraction(generation);
@@ -1354,40 +1671,84 @@ export class TextSession {
         if (epoch !== undefined && epoch !== this.editEpoch) {
           return;
         }
+        if (automatic && this.activeGestures > 0) {
+          deferred = true;
+          return;
+        }
         revision = this.revision;
         const changes = this.cloneChanges();
         if (!equalBytes(await this.store.read(), this.baseline)) {
           return this.conflict();
         }
-        output =
+        if (epoch !== undefined && epoch !== this.editEpoch) {
+          return;
+        }
+        if (!automatic) {
+          const deferredStale = this.staleDraftBytes(this.baseline);
+          if (deferredStale) {
+            await this.rebaselineDraftBytes(this.baseline, deferredStale, epoch, false);
+          }
+        }
+        if (automatic && (this.activeGestures > 0 || revision !== this.revision)) {
+          deferred = true;
+          return;
+        }
+        written =
           this.candidate?.revision === revision
-            ? this.candidate.bytes
-            : await writeTextPdf(this.seed, changes, this.font);
+            ? this.candidate.result
+            : await writeTextPdfResult(this.seed, changes, this.font);
+        if (epoch !== undefined && epoch !== this.editEpoch) {
+          return;
+        }
+        if (revision >= (this.candidate?.revision ?? -1)) {
+          this.candidate = { revision, result: written };
+        }
+        if (automatic && (this.activeGestures > 0 || revision !== this.revision)) {
+          deferred = true;
+          return;
+        }
         // An explicit Save can happen before the UI's checkpoint timer. Keep a
         // complete verified candidate before touching the source, including on
         // adapters that can fail after a partial write.
         if (this.store.draft) {
           const baseline = this.baseline;
-          const candidate = output;
+          const candidate = written.bytes;
           const journal = this.draftQueue
             .catch(() => {})
             .then(async () => {
-              if (epoch !== undefined && epoch !== this.editEpoch) {
+              if (
+                (epoch !== undefined && epoch !== this.editEpoch) ||
+                baseline !== this.baseline ||
+                this.draftRevision >= revision ||
+                (automatic && (this.activeGestures > 0 || revision !== this.revision))
+              ) {
                 return;
               }
-              if (this.draftRevision >= revision) {
+              const baselineHash = await hash(baseline);
+              if (
+                (epoch !== undefined && epoch !== this.editEpoch) ||
+                baseline !== this.baseline ||
+                this.draftRevision >= revision ||
+                (automatic && (this.activeGestures > 0 || revision !== this.revision))
+              ) {
                 return;
               }
-              await this.store.draft!.write({
-                baselineHash: await hash(baseline),
-                bytes: candidate,
-              });
-              if (baseline === this.baseline && epoch === this.editEpoch) {
-                this.draftRevision = revision;
+              await this.store.draft!.write({ baselineHash, bytes: candidate });
+              this.lastDraft = { baseline, bytes: candidate };
+              if (baseline === this.baseline && (epoch === undefined || epoch === this.editEpoch)) {
+                this.draftRevision = Math.max(this.draftRevision, revision);
+                this.lastCheckpointAt = Date.now();
               }
             });
           this.draftQueue = journal;
           await journal;
+        }
+        if (epoch !== undefined && epoch !== this.editEpoch) {
+          return;
+        }
+        if (automatic && (this.activeGestures > 0 || revision !== this.revision)) {
+          deferred = true;
+          return;
         }
         this.backupPath = await this.store.backup(this.baseline);
         // A new tap/focus can arrive during PDF serialization or backup I/O.
@@ -1398,6 +1759,10 @@ export class TextSession {
         if (epoch !== undefined && epoch !== this.editEpoch) {
           return;
         }
+        if (automatic && (this.activeGestures > 0 || revision !== this.revision)) {
+          deferred = true;
+          return;
+        }
         // Recheck after serialization/backup/waiting. The synchronous idle check
         // also catches a new interaction during this final asynchronous read.
         if (!equalBytes(await this.store.read(), this.baseline)) {
@@ -1406,38 +1771,72 @@ export class TextSession {
         if (epoch !== undefined && epoch !== this.editEpoch) {
           return;
         }
+        if (automatic && (this.activeGestures > 0 || revision !== this.revision)) {
+          deferred = true;
+          return;
+        }
       } while (
         revision !== this.revision ||
         (generation !== undefined && !this.interactions.isIdle(generation))
       );
+      const output = written.bytes;
       await this.store.write(output);
       if (!equalBytes(await this.store.read(), output)) {
         return this.conflict();
       }
       this.baseline = output;
+      this.candidate = undefined;
       this.draftRevision = -1;
-      const savedSnapshot = await readTextPdf(output);
-      for (const field of savedSnapshot.fields) {
-        this.persistedFieldNames.add(field.name);
+      for (const name of written.persistedFieldNames) {
+        this.persistedFieldNames.add(name);
       }
       if (this.snapshot.strokes.length) {
-        const saved = new Map(
-          savedSnapshot.strokes.map((stroke) => [stroke.id, stroke.annotationId]),
-        );
         for (const stroke of this.snapshot.strokes) {
-          stroke.annotationId = saved.get(stroke.id);
+          stroke.annotationId = written.strokeAnnotationIds.get(stroke.id);
         }
       }
       this.savedRevision = revision;
       await this.draftQueue.catch(() => {});
+      const staleDraft = this.staleDraftBytes(output);
       if (!this.dirty) {
-        await this.store.draft?.clear();
+        this.autosavePending = false;
+        this.firstPendingAt = undefined;
+        this.lastCheckpointAt = undefined;
+        if (this.store.draft) {
+          const clear = this.draftQueue
+            .catch(() => {})
+            .then(async () => {
+              if (
+                this.dirty ||
+                (epoch !== undefined && epoch !== this.editEpoch) ||
+                this.baseline !== output
+              ) {
+                return;
+              }
+              await this.store.draft!.clear();
+              this.lastDraft = undefined;
+            });
+          this.draftQueue = clear;
+          await clear;
+        }
+      } else if (automatic) {
+        this.status = 'unsaved';
+        this.notify();
+        if (staleDraft) {
+          await this.rebaselineDraftBytes(output, staleDraft, epoch, true);
+        }
+        deferred = true;
+        return;
       } else {
-        await this.checkpoint();
+        if (staleDraft) {
+          await this.rebaselineDraftBytes(output, staleDraft, epoch, false);
+        }
+        await this.performCheckpoint(false, true);
       }
       this.status = this.dirty ? 'unsaved' : 'saved';
       this.notify();
     } catch (error) {
+      failed = true;
       if (!this.conflicted) {
         this.status = 'error';
       }
@@ -1446,10 +1845,28 @@ export class TextSession {
       throw error;
     } finally {
       this.writing = false;
+      if (!failed && !this.conflicted && !this.replacing && this.activeGestures === 0) {
+        const deferredStale = this.staleDraftBytes();
+        if (deferredStale) {
+          void this.rebaselineDraftBytes(this.baseline, deferredStale, this.editEpoch, true).catch(
+            () => {},
+          );
+        }
+      }
+      if (!failed && !this.conflicted && !this.replacing && this.dirty) {
+        if (deferred && this.status !== 'unsaved') {
+          this.status = 'unsaved';
+          this.notify();
+        }
+        if (deferred || this.autosavePending || automatic) {
+          this.scheduleAutosave(this.autosaveDelayMs, this.autosaveCheckpointMs);
+        }
+      }
     }
   }
 
   private conflict(): never {
+    this.cancelAutosave();
     this.status = 'conflict';
     this.error =
       'The PDF changed outside this session. Your pending text and marks are kept here. Reload to use the newer PDF.';

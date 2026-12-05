@@ -1,12 +1,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
-import { setImmediate } from 'node:timers/promises';
+import { setImmediate, setTimeout as pause } from 'node:timers/promises';
 import { PDFDocument, PDFDict, PDFName, PDFString, degrees } from 'pdf-lib';
 import { AnnotationMode, OPS, getDocument } from 'pdfjs-dist/legacy/build/pdf.mjs';
 import { TextSession } from '../src/pdf/text-session.ts';
 import { readTextPdf } from '../src/pdf/text-engine.ts';
-import type { PdfStore } from '../src/pdf/text-session.ts';
+import type { PdfDraft, PdfStore } from '../src/pdf/text-session.ts';
 
 const font = new Uint8Array(
   await readFile(new URL('../assets/fonts/NotoSans-Regular.ttf', import.meta.url)),
@@ -670,4 +670,420 @@ test('rejects read-only fields and documents with XFA or signature dictionaries'
   const signed = await PDFDocument.load(bytes);
   signed.context.register(signed.context.obj({ FT: 'Sig', ByteRange: [0, 10, 20, 30] }));
   await assert.rejects(readTextPdf(await signed.save()), /signature/);
+});
+
+test('shared autosave defers during active gestures, yields to new edits, checkpoints long bursts, and honors explicit saves', async () => {
+  const seed = await fixture();
+  const file = memory(seed);
+  let draft: PdfDraft | null = null;
+  let draftWrites = 0;
+  let continueBackup!: () => void;
+  let backupEntered!: () => void;
+  let blockBackup = false;
+  const session = await TextSession.open(
+    {
+      ...file.store,
+      backup: async (bytes) => {
+        if (blockBackup) {
+          blockBackup = false;
+          backupEntered();
+          await new Promise<void>((resolve) => {
+            continueBackup = resolve;
+          });
+        }
+        return file.store.backup(bytes);
+      },
+      draft: {
+        read: async () => draft && structuredClone(draft),
+        write: async (value) => {
+          draft = structuredClone(value);
+          draftWrites++;
+        },
+        clear: async () => {
+          draft = null;
+        },
+      },
+    },
+    font,
+  );
+  const detach = session.attachAutosave();
+  try {
+    // 1. Active gestures defer autosave until release + quiet period.
+    const endGesture = session.beginGesture();
+    session.setValue('Name', 'During gesture');
+    session.scheduleAutosave(25, 10_000);
+    await pause(60);
+    assert.equal(file.writes(), 0);
+    endGesture();
+    await pause(70);
+    assert.equal(file.writes(), 1);
+    assert.equal((await readTextPdf(file.bytes())).fields[0]!.value, 'During gesture');
+
+    // 2. A new edit arriving while automatic save is preparing causes it to yield
+    // without overwriting the PDF, then commits once editing pauses.
+    const entered = new Promise<void>((resolve) => {
+      backupEntered = resolve;
+    });
+    blockBackup = true;
+    session.setValue('Name', 'First pass');
+    session.scheduleAutosave(15, 10_000);
+    await entered;
+    const midGesture = session.beginGesture();
+    session.setValue('Name', 'Typed mid-save');
+    continueBackup();
+    await pause(40);
+    assert.equal(file.writes(), 1, 'yielding autosave must not write stale bytes');
+    assert.equal(session.status, 'unsaved');
+    midGesture();
+    await pause(60);
+    assert.equal(file.writes(), 2);
+    assert.equal((await readTextPdf(file.bytes())).fields[0]!.value, 'Typed mid-save');
+
+    // 3. Continuous editing past checkpointMs writes a recovery draft between gestures.
+    session.setValue('Name', 'Long session edit');
+    session.scheduleAutosave(40, 0);
+    await pause(15);
+    assert(draftWrites > 0);
+    assert.equal(file.writes(), 2);
+    assert.equal((await readTextPdf(draft!.bytes)).fields[0]!.value, 'Long session edit');
+
+    // 4. Explicit save cancels pending autosave and commits immediately.
+    session.setValue('Name', 'Explicit commit');
+    session.scheduleAutosave(500, 10_000);
+    await session.save();
+    assert.equal(file.writes(), 3);
+    assert.equal(draft, null);
+    assert.equal(session.status, 'saved');
+  } finally {
+    detach();
+  }
+});
+
+test('autosave handles edits during draft cleanup, concurrent checkpoints during source write, continuous bursts, and gestures during baseline hashing', async () => {
+  const seed = await fixture();
+  const file = memory(seed);
+  let draft: PdfDraft | null = null;
+  let draftWrites = 0;
+  let blockClear = false;
+  let clearEntered!: () => void;
+  let continueClear!: () => void;
+  let blockWrite = false;
+  let writeEntered!: () => void;
+  let continueWrite!: () => void;
+  const session = await TextSession.open(
+    {
+      ...file.store,
+      write: async (bytes) => {
+        if (blockWrite) {
+          blockWrite = false;
+          writeEntered();
+          await new Promise<void>((resolve) => {
+            continueWrite = resolve;
+          });
+        }
+        return file.store.write(bytes);
+      },
+      draft: {
+        read: async () => draft && structuredClone(draft),
+        write: async (value) => {
+          draft = structuredClone(value);
+          draftWrites++;
+        },
+        clear: async () => {
+          if (blockClear) {
+            blockClear = false;
+            clearEntered();
+            await new Promise<void>((resolve) => {
+              continueClear = resolve;
+            });
+          }
+          draft = null;
+        },
+      },
+    },
+    font,
+  );
+  const detach = session.attachAutosave();
+  try {
+    // 1. An edit made while draft.clear() is pending still triggers autosave.
+    const inClear = new Promise<void>((resolve) => {
+      clearEntered = resolve;
+    });
+    blockClear = true;
+    session.setValue('Name', 'Before clear');
+    session.scheduleAutosave(15, 10_000);
+    await inClear;
+    session.setValue('Name', 'During clear');
+    session.scheduleAutosave(15, 10_000);
+    continueClear();
+    await pause(80);
+    assert.equal((await readTextPdf(file.bytes())).fields[0]!.value, 'During clear');
+    assert.equal(session.status, 'saved');
+
+    // 2. A concurrent checkpoint created during store.write() is re-baselined
+    // after the source write so reopening before the follow-up save never conflicts.
+    const inWrite = new Promise<void>((resolve) => {
+      writeEntered = resolve;
+    });
+    blockWrite = true;
+    session.setValue('Name', 'Writing old');
+    session.scheduleAutosave(120, 10_000);
+    await inWrite;
+    session.setValue('Name', 'Newer checkpointed');
+    await session.checkpoint();
+    const writesBeforeRebaseline = draftWrites;
+    continueWrite();
+    while (draftWrites === writesBeforeRebaseline) {
+      await setImmediate();
+    }
+    const reopened = await TextSession.open(
+      {
+        ...file.store,
+        draft: {
+          read: async () => draft && structuredClone(draft),
+          write: async (value) => {
+            draft = structuredClone(value);
+          },
+          clear: async () => {
+            draft = null;
+          },
+        },
+      },
+      font,
+    );
+    assert.equal(reopened.status, 'unsaved');
+    assert.equal(reopened.dirty, true);
+    assert.equal(reopened.snapshot.fields[0]!.value, 'Newer checkpointed');
+    await pause(180);
+    assert.equal((await readTextPdf(file.bytes())).fields[0]!.value, 'Newer checkpointed');
+    assert.equal(draft, null);
+
+    // 3. Continuous edits across async ticks during serialization still write a checkpoint.
+    draftWrites = 0;
+    const writesBeforeBurst = file.writes();
+    session.setValue('Name', 'Burst 1');
+    session.scheduleAutosave(120, 0);
+    for (let step = 2; step <= 5; step++) {
+      await setImmediate();
+      session.setValue('Name', `Burst ${step}`);
+      session.scheduleAutosave(120, 0);
+    }
+    await pause(40);
+    assert(draftWrites > 0, 'continuous typing must not starve periodic checkpoints');
+    assert.equal(file.writes(), writesBeforeBurst);
+    const burstDraft = draft as PdfDraft | null;
+    assert(burstDraft !== null);
+    assert.match((await readTextPdf(burstDraft.bytes)).fields[0]!.value, /^Burst /);
+
+    // 4. A gesture starting during async baseline hashing defers draft.write() until released
+    // on both the periodic checkpoint path and the idle autosave journal path.
+    await session.save();
+    for (const [label, delayMs, checkpointMs, minWaitMs] of [
+      ['Burst hash gesture', 60, 0, 35],
+      ['Idle hash gesture', 15, 10_000, 55],
+    ] as const) {
+      draftWrites = 0;
+      const writesBefore = file.writes();
+      const subtle = globalThis.crypto.subtle;
+      const originalDigest = subtle.digest.bind(subtle);
+      let releaseDuringHash: (() => void) | undefined;
+      subtle.digest = (async (...args: Parameters<typeof subtle.digest>) => {
+        if (!releaseDuringHash) {
+          releaseDuringHash = session.beginGesture();
+        }
+        return originalDigest(...args);
+      }) as typeof subtle.digest;
+      try {
+        session.setValue('Name', label);
+        session.scheduleAutosave(delayMs, checkpointMs);
+        await pause(minWaitMs);
+        assert(releaseDuringHash, `${label}: expected baseline hash to run`);
+        assert.equal(
+          draftWrites,
+          0,
+          `${label}: gesture begun during hash must prevent draft write`,
+        );
+        assert.equal(file.writes(), writesBefore);
+      } finally {
+        subtle.digest = originalDigest;
+        releaseDuringHash?.();
+      }
+      await pause(160);
+      assert.equal((await readTextPdf(file.bytes())).fields[0]!.value, label);
+    }
+
+    // 5. An edit made inside an active gesture while store.write() is running (without an
+    // explicit checkpoint) skips redundant draft writes and avoids a false conflict on reopen.
+    const gestureWriteBlocked = new Promise<void>((resolve) => {
+      writeEntered = resolve;
+    });
+    blockWrite = true;
+    session.setValue('Name', 'Committed before gesture');
+    session.scheduleAutosave(15, 10_000);
+    await gestureWriteBlocked;
+    const writesAtGestureStart = draftWrites;
+    const pdfWritesAtGestureStart = file.writes();
+    const endPausedGesture = session.beginGesture();
+    session.setValue('Name', 'Deferred during write');
+    session.scheduleAutosave(15, 10_000);
+    continueWrite();
+    await pause(50);
+    assert.equal(draftWrites, writesAtGestureStart);
+    assert.equal(file.writes(), pdfWritesAtGestureStart + 1);
+    const reopenedDuringGesture = await TextSession.open(
+      {
+        ...file.store,
+        draft: {
+          read: async () => draft && structuredClone(draft),
+          write: async (value) => {
+            draft = structuredClone(value);
+          },
+          clear: async () => {
+            draft = null;
+          },
+        },
+      },
+      font,
+    );
+    assert.equal(reopenedDuringGesture.status, 'saved');
+    assert.equal(reopenedDuringGesture.snapshot.fields[0]!.value, 'Committed before gesture');
+    endPausedGesture();
+    await pause(120);
+    assert.equal((await readTextPdf(file.bytes())).fields[0]!.value, 'Deferred during write');
+    assert.equal(draft, null);
+
+    // 6. Explicit save re-baselines a verified pending checkpoint before attempting
+    // to serialize a newer edit whose unsupported glyph throws.
+    const badGlyphWriteBlocked = new Promise<void>((resolve) => {
+      writeEntered = resolve;
+    });
+    blockWrite = true;
+    session.setValue('Name', 'Explicit A');
+    const explicitSave = session.save();
+    await badGlyphWriteBlocked;
+    session.setValue('Name', 'Checkpointed B');
+    await session.checkpoint();
+    session.setValue('Name', 'Invalid \u{1F600}');
+    continueWrite();
+    await assert.rejects(explicitSave, /cannot render U\+1F600/);
+    const recoveredB = await TextSession.open(
+      {
+        ...file.store,
+        draft: {
+          read: async () => draft && structuredClone(draft),
+          write: async (value) => {
+            draft = structuredClone(value);
+          },
+          clear: async () => {
+            draft = null;
+          },
+        },
+      },
+      font,
+    );
+    assert.equal(recoveredB.status, 'unsaved');
+    assert.equal(recoveredB.snapshot.fields[0]!.value, 'Checkpointed B');
+
+    // 7. A gesture begun during the post-write re-baseline hash(output) defers draft.write()
+    // until gesture release, then immediately re-baselines cleanly before follow-up autosave.
+    session.setValue('Name', 'Clean baseline');
+    await session.save();
+    const rebaselineBlocked = new Promise<void>((resolve) => {
+      writeEntered = resolve;
+    });
+    blockWrite = true;
+    session.setValue('Name', 'Auto A');
+    session.scheduleAutosave(15, 10_000);
+    await rebaselineBlocked;
+    session.setValue('Name', 'Auto B');
+    await session.checkpoint();
+    const writesBeforeRebaselineGesture = draftWrites;
+    const subtle = globalThis.crypto.subtle;
+    const originalDigest = subtle.digest.bind(subtle);
+    let releaseRebaselineGesture: (() => void) | undefined;
+    let triggerGestureOnNextHash = false;
+    subtle.digest = (async (...args: Parameters<typeof subtle.digest>) => {
+      if (triggerGestureOnNextHash && !releaseRebaselineGesture) {
+        triggerGestureOnNextHash = false;
+        releaseRebaselineGesture = session.beginGesture();
+      }
+      return originalDigest(...args);
+    }) as typeof subtle.digest;
+    try {
+      triggerGestureOnNextHash = true;
+      continueWrite();
+      await pause(50);
+      assert(releaseRebaselineGesture, 'expected post-write re-baseline hash to run');
+      assert.equal(draftWrites, writesBeforeRebaselineGesture);
+    } finally {
+      subtle.digest = originalDigest;
+    }
+    releaseRebaselineGesture!();
+    while (draftWrites === writesBeforeRebaselineGesture) {
+      await setImmediate();
+    }
+    const reopenedAfterGesture = await TextSession.open(
+      {
+        ...file.store,
+        draft: {
+          read: async () => draft && structuredClone(draft),
+          write: async (value) => {
+            draft = structuredClone(value);
+          },
+          clear: async () => {
+            draft = null;
+          },
+        },
+      },
+      font,
+    );
+    assert.equal(reopenedAfterGesture.status, 'unsaved');
+    assert.equal(reopenedAfterGesture.snapshot.fields[0]!.value, 'Auto B');
+    await pause(120);
+    assert.equal((await readTextPdf(file.bytes())).fields[0]!.value, 'Auto B');
+    assert.equal(draft, null);
+
+    // 8. When autosave defers re-baselining a checkpoint during an active gesture and a queued
+    // explicit save throws on a newer invalid edit, reopening during the held gesture recovers
+    // the checkpoint without conflict.
+    const handoffBlocked = new Promise<void>((resolve) => {
+      writeEntered = resolve;
+    });
+    blockWrite = true;
+    session.setValue('Name', 'Handoff A');
+    session.scheduleAutosave(15, 10_000);
+    await handoffBlocked;
+    session.setValue('Name', 'Handoff B');
+    await session.checkpoint();
+    const releaseHandoffGesture = session.beginGesture();
+    try {
+      session.setValue('Name', 'Invalid \u{1F600}');
+      continueWrite();
+      const queuedSave = session.save();
+      await assert.rejects(queuedSave, /cannot render U\+1F600/);
+      const recoveredDuringGesture = await TextSession.open(
+        {
+          ...file.store,
+          draft: {
+            read: async () => draft && structuredClone(draft),
+            write: async (value) => {
+              draft = structuredClone(value);
+            },
+            clear: async () => {
+              draft = null;
+            },
+          },
+        },
+        font,
+      );
+      assert.equal(recoveredDuringGesture.status, 'unsaved');
+      assert.equal(recoveredDuringGesture.snapshot.fields[0]!.value, 'Handoff B');
+    } finally {
+      releaseHandoffGesture();
+    }
+    session.setValue('Name', 'Clean finish');
+    await session.save();
+  } finally {
+    detach();
+  }
 });

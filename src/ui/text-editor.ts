@@ -117,10 +117,10 @@ export class TextEditor extends Component {
   private selected?: string;
   private selectedStroke?: string;
   private focused?: { input: HTMLInputElement | HTMLTextAreaElement; page: number; name: string };
-  private timer?: number;
+  private detachAutosave?: () => void;
   private unsubscribe?: () => void;
   private focusInteraction?: { input: HTMLElement; release: () => void };
-  private composing = new Set<HTMLInputElement | HTMLTextAreaElement>();
+  private composing = new Map<HTMLInputElement | HTMLTextAreaElement, () => void>();
   private editing?: string;
   private selection?: ObjectSelection;
   private objectScope?: Scope;
@@ -716,6 +716,7 @@ export class TextEditor extends Component {
       return;
     }
     this.session = session;
+    this.detachAutosave = session.attachAutosave((error) => this.showError(error));
     this.selection = this.addChild(
       new ObjectSelection(
         session,
@@ -1645,7 +1646,7 @@ export class TextEditor extends Component {
                   this.selected = field.name;
                 }
                 signature = field ? JSON.stringify(currentField()) : undefined;
-                release = session.beginInteraction();
+                release = session.beginGesture();
                 const editingSpacing =
                   this.native.element.ownerDocument.activeElement?.matches('.pfs-spacing-value');
                 for (const entry of this.layers.values()) {
@@ -2040,16 +2041,7 @@ export class TextEditor extends Component {
   }
 
   private scheduleSave(): void {
-    if (this.timer !== undefined) {
-      this.native.element.ownerDocument.defaultView!.clearTimeout(this.timer);
-    }
-    this.timer = this.native.element.ownerDocument.defaultView!.setTimeout(() => {
-      this.timer = undefined;
-      void this.session
-        ?.checkpoint()
-        .then(() => this.session?.save())
-        .catch((error) => this.showError(error));
-    }, 900);
+    this.session?.scheduleAutosave();
   }
 
   private releaseFocus(): void {
@@ -2057,11 +2049,12 @@ export class TextEditor extends Component {
     this.focusInteraction = undefined;
   }
 
+  private releaseComposing(input: HTMLInputElement | HTMLTextAreaElement): void {
+    this.composing.get(input)?.();
+    this.composing.delete(input);
+  }
+
   private async save(): Promise<void> {
-    if (this.timer !== undefined) {
-      this.native.element.ownerDocument.defaultView!.clearTimeout(this.timer);
-      this.timer = undefined;
-    }
     try {
       await this.session?.save();
     } catch (error) {
@@ -2152,6 +2145,7 @@ export class TextEditor extends Component {
         entry.cancelPlacement?.();
         this.removeChild(entry.ink);
         for (const control of entry.controls.values()) {
+          this.releaseComposing(control.input);
           control.dispose?.();
         }
         entry.layer.remove();
@@ -2234,7 +2228,7 @@ export class TextEditor extends Component {
           if (this.focusInteraction && control.frame.contains(this.focusInteraction.input)) {
             this.releaseFocus();
           }
-          this.composing.delete(control.input);
+          this.releaseComposing(control.input);
           control.dispose?.();
           control.frame.remove();
           entry.controls.delete(key);
@@ -2413,7 +2407,7 @@ export class TextEditor extends Component {
       }
     });
     input.addEventListener('compositionend', () => {
-      this.composing.delete(input);
+      this.releaseComposing(input);
       try {
         this.session!.setValue(field.name, input.value);
         this.growField(entry, control);
@@ -2423,15 +2417,13 @@ export class TextEditor extends Component {
       }
     });
     input.addEventListener('compositionstart', () => {
-      this.composing.add(input);
-      if (this.timer !== undefined) {
-        doc.defaultView!.clearTimeout(this.timer);
-        this.timer = undefined;
-      }
+      this.releaseComposing(input);
+      this.composing.set(input, this.session?.beginGesture() ?? (() => {}));
     });
     input.addEventListener('blur', () => {
       // Explicit clicks, Tab and Escape clear the focus record; retain it when
       // a document reload detaches this control before replacement.
+      this.releaseComposing(input);
       if (this.focusInteraction?.input === input) {
         this.releaseFocus();
       }
@@ -2759,7 +2751,7 @@ export class TextEditor extends Component {
         rect: screenRectangle(viewport, widget.rect),
         handle: handle ? rotatedHandle(handle, viewport.rotation - widget.rotation) : undefined,
         signature: signature(),
-        release: this.session!.beginInteraction(),
+        release: this.session!.beginGesture(),
       };
       select();
       frame.focus({ preventScroll: true });
@@ -2959,7 +2951,7 @@ export class TextEditor extends Component {
       start = point(event);
       pointer = event.pointerId;
       release?.();
-      release = this.session?.beginInteraction();
+      release = this.session?.beginGesture();
       entry.layer.setPointerCapture(event.pointerId);
     });
     entry.layer.addEventListener('pointermove', (event) => {
@@ -3065,9 +3057,12 @@ export class TextEditor extends Component {
     }
     this.loaded = false;
     this.releaseFocus();
-    if (this.timer !== undefined) {
-      this.native.element.ownerDocument.defaultView!.clearTimeout(this.timer);
+    for (const release of this.composing.values()) {
+      release();
     }
+    this.composing.clear();
+    this.detachAutosave?.();
+    this.detachAutosave = undefined;
     this.unsubscribe?.();
     // Commit edits when a note/embed closes; errors remain in the shared session.
     if (this.session?.dirty) {
@@ -3087,7 +3082,6 @@ export class TextEditor extends Component {
     this.layers.clear();
     this.toolbar.remove();
     this.message.remove();
-    this.composing.clear();
     this.native.element.classList.remove('pdf-form-studio-view', 'pdf-form-studio-editing');
     delete this.native.element.dataset.pdfTool;
   }

@@ -62,7 +62,13 @@ export function loadBackups(value: unknown, root: string): Record<string, Backup
 
 export async function hash(bytes: Uint8Array): Promise<string> {
   // Web Crypto is independent of DOM/window ownership, including pop-out views.
-  const digest = await globalThis.crypto.subtle.digest('SHA-256', bytes.slice().buffer);
+  const input =
+    bytes.buffer instanceof ArrayBuffer
+      ? bytes.byteOffset === 0 && bytes.byteLength === bytes.buffer.byteLength
+        ? bytes.buffer
+        : new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength)
+      : bytes.slice();
+  const digest = await globalThis.crypto.subtle.digest('SHA-256', input);
   return Array.from(new Uint8Array(digest), (value) => value.toString(16).padStart(2, '0')).join(
     '',
   );
@@ -75,6 +81,7 @@ export class RecoveryCopies {
   private persist: () => Promise<void>;
   private root: string;
   private queues = new Map<string, Promise<string>>();
+  private persisted = new Map<string, string>();
 
   constructor(
     store: RecoveryStore,
@@ -86,6 +93,19 @@ export class RecoveryCopies {
     this.records = records;
     this.persist = persist;
     this.root = root;
+  }
+
+  invalidatePersisted(): void {
+    this.persisted.clear();
+  }
+
+  private fingerprint(record: BackupRecord): string {
+    return JSON.stringify([
+      record.original,
+      record.originalHash ?? '',
+      record.recovery ?? '',
+      record.recoveryHash ?? '',
+    ]);
   }
 
   path(source: string, kind: BackupKind = 'original'): string | undefined {
@@ -151,6 +171,7 @@ export class RecoveryCopies {
     purpose: BackupPurpose,
   ): Promise<string> {
     let record = this.records[source];
+    let recordChanged = false;
     if (!record) {
       const label = name.replace(/\.pdf$/i, '');
       record = {
@@ -159,6 +180,7 @@ export class RecoveryCopies {
       await this.writeVerified(record.original, bytes);
       record.originalHash = await hash(bytes);
       this.records[source] = record;
+      recordChanged = true;
     } else {
       const existing = await this.store.read(record.original);
       if (!existing) {
@@ -172,7 +194,10 @@ export class RecoveryCopies {
             'The original recovery copy changed outside PDF Editor. Your pending text is kept; recover the backup before saving.',
           );
         }
-        record.originalHash = actual;
+        if (record.originalHash !== actual) {
+          record.originalHash = actual;
+          recordChanged = true;
+        }
       }
     }
     let path = record.original;
@@ -187,14 +212,20 @@ export class RecoveryCopies {
       await this.writeVerified(path, bytes);
       record.recovery = path;
       record.recoveryHash = await hash(bytes);
+      recordChanged = true;
     }
+    const fingerprint = this.fingerprint(record);
     // Also retry failed index writes when reusing an already verified copy.
-    try {
-      await this.persist();
-    } catch (error) {
-      record.recovery = previousRecovery;
-      record.recoveryHash = previousHash;
-      throw error;
+    if (recordChanged || this.persisted.get(source) !== fingerprint) {
+      try {
+        await this.persist();
+        this.persisted.set(source, fingerprint);
+      } catch (error) {
+        this.persisted.delete(source);
+        record.recovery = previousRecovery;
+        record.recoveryHash = previousHash;
+        throw error;
+      }
     }
     return path;
   }

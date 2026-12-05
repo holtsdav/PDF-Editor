@@ -55,6 +55,10 @@ async function vault(configDir = '.obsidian') {
       return files.get(path)!.slice().buffer;
     },
     writeBinary: async (path: string, bytes: ArrayBuffer) => {
+      if (path === interrupted || (interrupted === '*' && path.includes('/drafts/'))) {
+        files.set(path, encoder.encode('{interrupted'));
+        throw new Error('Interrupted journal write');
+      }
       files.set(path, new Uint8Array(bytes).slice());
     },
     mkdir: async (path: string) => {
@@ -428,4 +432,53 @@ test('pending edits prevent recovery cleanup even after their last view closes',
   assert(v.files.has(v.draft));
   await assert.rejects(v.create().clearRecoveryStorage(), /Pending or leftover PDF drafts/);
   assert(v.files.has(v.draft));
+});
+
+test('a reused path after a failed rename persist refuses subsequent overwrites until persistence succeeds', async () => {
+  const v = await vault();
+  const first = await v.sessions.get(v.file);
+  first.setValue('Answer', 'First saved');
+  await first.save();
+
+  const otherPath = 'Folder/Other.pdf';
+  const other = { path: otherPath, name: 'Other.pdf', basename: 'Other' } as TFile;
+  const otherSeed = v.files.get(v.file.path)!.slice();
+  v.files.set(otherPath, otherSeed);
+  v.loaded.set(otherPath, other);
+  const second = await v.sessions.get(other);
+  second.setValue('Answer', 'Second saved');
+  await second.save();
+
+  // Move the first file away from Folder/Worksheet.pdf.
+  const movedPath = 'Folder/Moved.pdf';
+  v.files.set(movedPath, v.files.get(v.file.path)!);
+  v.files.delete(v.file.path);
+  v.loaded.delete(v.file.path);
+  v.file.path = movedPath;
+  v.loaded.set(movedPath, v.file);
+  await v.sessions.renamed(v.file, 'Folder/Worksheet.pdf');
+
+  // Reuse Folder/Worksheet.pdf with the second file while index persistence fails.
+  const reusedPath = 'Folder/Worksheet.pdf';
+  v.files.set(reusedPath, v.files.get(otherPath)!);
+  v.files.delete(otherPath);
+  v.loaded.delete(otherPath);
+  other.path = reusedPath;
+  other.name = 'Worksheet.pdf';
+  other.basename = 'Worksheet';
+  v.loaded.set(reusedPath, other);
+  v.failPersistence(true);
+  await assert.rejects(v.sessions.renamed(other, otherPath), /Index write failed/);
+
+  const beforeOverwrite = v.files.get(reusedPath)!.slice();
+  second.setValue('Answer', 'Must not overwrite');
+  await assert.rejects(second.save(), /Index write failed/);
+  assert.deepEqual(v.files.get(reusedPath), beforeOverwrite);
+
+  v.failPersistence(false);
+  await second.save();
+  assert.equal(
+    (await readTextPdf(v.files.get(reusedPath)!)).fields[0]!.value,
+    'Must not overwrite',
+  );
 });

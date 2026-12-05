@@ -224,6 +224,7 @@ export function writeInk(
   pdf: PDFDocument,
   added: Map<string, InkStroke>,
   deleted: Set<string>,
+  sharedReplaced?: Set<PDFRef>,
 ): void {
   const existing = new Map(readInk(pdf).map((stroke) => [stroke.id, stroke]));
   const replaced = referencedObjects(
@@ -328,14 +329,20 @@ export function writeInk(
       page.node.addAnnot(context.register(dict));
     }
   }
-  pruneReplacedObjects(pdf, replaced);
+  if (sharedReplaced) {
+    for (const ref of replaced) {
+      sharedReplaced.add(ref);
+    }
+  } else {
+    pruneReplacedObjects(pdf, replaced);
+  }
 }
 
 export function verifyInk(
   pdf: PDFDocument,
   added: Map<string, InkStroke>,
   deleted: Set<string>,
-): void {
+): Map<string, InkStroke> {
   const saved = new Map(readInk(pdf).map((stroke) => [stroke.id, stroke]));
   for (const id of deleted) {
     if (saved.has(id)) {
@@ -372,4 +379,5 @@ export function verifyInk(
       throw new Error('PDF drawing appearance verification failed.');
     }
   }
+  return saved;
 }

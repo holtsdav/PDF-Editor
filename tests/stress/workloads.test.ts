@@ -8,6 +8,7 @@ import { getDocument } from 'pdfjs-dist/legacy/build/pdf.mjs';
 import { TextSession } from '../../src/pdf/text-session.ts';
 import type { PdfDraft, PdfStore } from '../../src/pdf/text-session.ts';
 import { readTextPdf } from '../../src/pdf/text-engine.ts';
+import { DraftJournal } from '../../src/pdf/draft-journal.ts';
 
 const font = new Uint8Array(
   await readFile(new URL('../../assets/fonts/NotoSans-Regular.ttf', import.meta.url)),
@@ -388,6 +389,31 @@ test('24 MiB of image data survives five full-file rewrites', { timeout: 120000 
   }
   const seed = await pdf.save();
   const file = memory(seed);
+  const journalFiles = new Map<string, Uint8Array>();
+  const journalTextDecoder = new TextDecoder();
+  const journalTextEncoder = new TextEncoder();
+  const journal = new DraftJournal({
+    exists: async (path) => journalFiles.has(path),
+    read: async (path) => journalTextDecoder.decode(journalFiles.get(path)!),
+    write: async (path, text) => {
+      journalFiles.set(path, journalTextEncoder.encode(text));
+    },
+    readBinary: async (path) => journalFiles.get(path)!.slice().buffer,
+    writeBinary: async (path, data) => {
+      journalFiles.set(path, new Uint8Array(data).slice());
+    },
+    remove: async (path) => {
+      journalFiles.delete(path);
+    },
+  });
+  const journaledStore: PdfStore = {
+    ...file.store,
+    draft: {
+      read: () => journal.read('image-heavy.draft'),
+      write: (value) => journal.write('image-heavy.draft', 'image-heavy.pdf', value),
+      clear: () => journal.clear('image-heavy.draft'),
+    },
+  };
   const start = performance.now();
   let lastTick = performance.now();
   let maxEventLoopDelay = 0;
@@ -399,7 +425,7 @@ test('24 MiB of image data survives five full-file rewrites', { timeout: 120000 
     lastTick = now;
   }, 10);
   try {
-    const session = await TextSession.open(file.store, font);
+    const session = await TextSession.open(journaledStore, font);
     for (let cycle = 0; cycle < 5; cycle++) {
       session.setValue('Answer-0', `Image workload ${cycle}`);
       await session.save();
