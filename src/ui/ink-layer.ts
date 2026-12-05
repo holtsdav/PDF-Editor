@@ -37,6 +37,11 @@ interface InkControl {
   hit: SVGPathElement;
   outline: SVGRectElement;
   handles: SVGRectElement[];
+  stroke?: InkStroke;
+  preview?: Point[];
+  viewportKey?: string;
+  selected?: boolean;
+  editable?: boolean;
   dispose(): void;
 }
 interface Gesture {
@@ -249,59 +254,75 @@ export class InkLayer extends Component {
       }
     }
     this.svg.setAttribute('viewBox', `0 0 ${page.viewport.width} ${page.viewport.height}`);
+    const viewportKey = `${page.viewport.width}:${page.viewport.height}:${page.viewport.rotation}:${page.viewport.scale}`;
+    const selectedId = this.options.selected();
+    const selectTool =
+      this.options.tool() === 'select' &&
+      this.session.status !== 'conflict' &&
+      !this.session.replacing;
     for (const stroke of strokes) {
       let control = this.controls.get(stroke.id);
       if (!control) {
         control = this.mount(stroke);
         this.controls.set(stroke.id, control);
       }
-      const points =
-        this.gesture?.id === stroke.id
-          ? (this.gesture.inkResize?.preview ?? stroke.points)
-          : stroke.points;
-      const path = this.path(points);
-      control.visual.setAttribute('d', path);
-      control.hit.setAttribute('d', path);
-      this.paint(control.visual, stroke.kind, stroke.width, stroke.color, stroke.opacity);
-      control.hit.setAttribute(
-        'stroke-width',
-        String(Math.max(12, stroke.width * page.viewport.scale)),
-      );
-      const editable =
-        this.options.tool() === 'select' &&
-        !stroke.readOnly &&
-        this.session.status !== 'conflict' &&
-        !this.session.replacing;
-      control.group.classList.toggle('is-interactive', editable);
-      control.group.tabIndex = editable ? 0 : -1;
-      const resizing = this.gesture?.id === stroke.id ? this.gesture.inkResize : undefined;
-      const p = page.viewport.convertToViewportRectangle(
-        resizing?.preview
-          ? strokeBounds(points, stroke.width, this.session.snapshot.pages[stroke.page - 1]!)
-          : stroke.rect,
-      );
-      control.outline.setAttribute('x', String(Math.min(p[0]!, p[2]!)));
-      control.outline.setAttribute('y', String(Math.min(p[1]!, p[3]!)));
-      control.outline.setAttribute('width', String(Math.abs(p[2]! - p[0]!)));
-      control.outline.setAttribute('height', String(Math.abs(p[3]! - p[1]!)));
-      control.outline.classList.toggle('is-selected', stroke.id === this.options.selected());
-      for (const handle of control.handles) {
-        const side = handle.dataset.inkResize!;
-        const x = side.includes('w')
-          ? Math.min(p[0]!, p[2]!)
-          : side.includes('e')
-            ? Math.max(p[0]!, p[2]!)
-            : (p[0]! + p[2]!) / 2;
-        const y = side.includes('n')
-          ? Math.min(p[1]!, p[3]!)
-          : side.includes('s')
-            ? Math.max(p[1]!, p[3]!)
-            : (p[1]! + p[3]!) / 2;
-        handle.setAttribute('x', String(x - 6));
-        handle.setAttribute('y', String(y - 6));
-        const visible = editable && stroke.id === this.options.selected();
-        handle.classList.toggle('is-selected', visible);
-        handle.tabIndex = visible ? 0 : -1;
+      const preview = this.gesture?.id === stroke.id ? this.gesture.inkResize?.preview : undefined;
+      const editable = selectTool && !stroke.readOnly;
+      const isSelected = stroke.id === selectedId;
+      const geometryChanged =
+        control.stroke !== stroke ||
+        control.preview !== preview ||
+        control.viewportKey !== viewportKey;
+      const stateChanged = control.selected !== isSelected || control.editable !== editable;
+      if (geometryChanged) {
+        const points = preview ?? stroke.points;
+        const path = this.path(points);
+        control.visual.setAttribute('d', path);
+        control.hit.setAttribute('d', path);
+        this.paint(control.visual, stroke.kind, stroke.width, stroke.color, stroke.opacity);
+        control.hit.setAttribute(
+          'stroke-width',
+          String(Math.max(12, stroke.width * page.viewport.scale)),
+        );
+        const p = page.viewport.convertToViewportRectangle(
+          preview
+            ? strokeBounds(points, stroke.width, this.session.snapshot.pages[stroke.page - 1]!)
+            : stroke.rect,
+        );
+        control.outline.setAttribute('x', String(Math.min(p[0]!, p[2]!)));
+        control.outline.setAttribute('y', String(Math.min(p[1]!, p[3]!)));
+        control.outline.setAttribute('width', String(Math.abs(p[2]! - p[0]!)));
+        control.outline.setAttribute('height', String(Math.abs(p[3]! - p[1]!)));
+        for (const handle of control.handles) {
+          const side = handle.dataset.inkResize!;
+          const x = side.includes('w')
+            ? Math.min(p[0]!, p[2]!)
+            : side.includes('e')
+              ? Math.max(p[0]!, p[2]!)
+              : (p[0]! + p[2]!) / 2;
+          const y = side.includes('n')
+            ? Math.min(p[1]!, p[3]!)
+            : side.includes('s')
+              ? Math.max(p[1]!, p[3]!)
+              : (p[1]! + p[3]!) / 2;
+          handle.setAttribute('x', String(x - 6));
+          handle.setAttribute('y', String(y - 6));
+        }
+        control.stroke = stroke;
+        control.preview = preview;
+        control.viewportKey = viewportKey;
+      }
+      if (stateChanged) {
+        control.group.classList.toggle('is-interactive', editable);
+        control.group.tabIndex = editable ? 0 : -1;
+        control.outline.classList.toggle('is-selected', isSelected);
+        const visible = editable && isSelected;
+        for (const handle of control.handles) {
+          handle.classList.toggle('is-selected', visible);
+          handle.tabIndex = visible ? 0 : -1;
+        }
+        control.selected = isSelected;
+        control.editable = editable;
       }
     }
     if (
@@ -406,7 +427,7 @@ export class InkLayer extends Component {
         straight: false,
         y: 0,
         signature: this.signature(),
-        release: this.session.beginInteraction(),
+        release: this.session.beginGesture(),
       };
       this.options.start();
       this.options.select(stroke.id);
@@ -610,7 +631,7 @@ export class InkLayer extends Component {
         ),
       ),
       signature: this.signature(),
-      release: this.session.beginInteraction(),
+      release: this.session.beginGesture(),
     };
     this.options.start();
     this.layer.focus({ preventScroll: true });

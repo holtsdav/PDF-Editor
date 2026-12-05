@@ -335,7 +335,7 @@ export class ObjectSelection extends Component {
         additive: event.shiftKey,
         signature: this.signature(entry),
         model: this.model(),
-        release: this.session.beginInteraction(),
+        release: this.session.beginGesture(),
       };
       layer.focus({ preventScroll: true });
       page.div.setPointerCapture(event.pointerId);

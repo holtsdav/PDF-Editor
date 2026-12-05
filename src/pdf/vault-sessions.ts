@@ -328,6 +328,7 @@ export class VaultSessions {
       await this.ensureFolder(this.root);
       // Keep records until deletion has succeeded. A failed or partial delete
       // must leave surviving originals indexed and missing ones blocking saves.
+      this.recovery.invalidatePersisted();
       const previous = Object.entries(this.backups);
       for (const key of Object.keys(this.backups)) {
         delete this.backups[key];
@@ -386,6 +387,7 @@ export class VaultSessions {
           }
         }
         if (this.backups[source]) {
+          this.recovery.invalidatePersisted();
           this.backups[target] = this.backups[source];
           delete this.backups[source];
         }

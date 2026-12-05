@@ -2077,3 +2077,52 @@ test('snapped marker preview and saved PDF use the selected thickness as a minim
     }
   }
 });
+
+test('pen strokes and IME composition hold the gesture guard to defer autosave until finished', async () => {
+  const f = await fixture();
+  try {
+    const layer = f.doc.querySelector<HTMLElement>('.pdf-form-studio-layer')!;
+    f.tool('Pen');
+    f.pointer(layer, 'pointerdown', 60, 200);
+    f.pointer(layer, 'pointermove', 160, 220);
+    // Even if an edit exists while drawing is active, autosave stays deferred until pointerup.
+    const box = f.session.add(1, [40, 500, 240, 540], 14, true);
+    f.session.setValue(box.name, 'Pending beside stroke');
+    f.session.scheduleAutosave(20, 10_000);
+    await pause(50);
+    assert.equal(f.writes(), 0);
+    f.pointer(layer, 'pointerup', 160, 220);
+    f.session.scheduleAutosave(20, 10_000);
+    await pause(60);
+    assert.equal(f.writes(), 1);
+
+    const input = f.doc.querySelector<HTMLTextAreaElement>(`[data-pdf-field="${box.name}"]`)!;
+    input.focus();
+    input.dispatchEvent(new f.doc.defaultView!.Event('compositionstart', { bubbles: true }));
+    f.session.setValue(box.name, 'Composing');
+    f.session.scheduleAutosave(20, 10_000);
+    await pause(50);
+    assert.equal(f.writes(), 1, 'IME composition must defer autosave until compositionend');
+    input.value = 'Composed';
+    input.dispatchEvent(new f.doc.defaultView!.Event('compositionend', { bubbles: true }));
+    f.session.scheduleAutosave(20, 10_000);
+    await pause(60);
+    assert.equal(f.writes(), 2);
+    assert.equal((await readTextPdf(f.bytes())).fields[0]!.value, 'Composed');
+
+    // Whole-page teardown during active composition must release its gesture guard.
+    input.dispatchEvent(new f.doc.defaultView!.Event('compositionstart', { bubbles: true }));
+    const oldPage = f.doc.querySelector('#page')!;
+    const replacement = f.doc.createElement('div');
+    replacement.id = 'page';
+    oldPage.replaceWith(replacement);
+    f.editor.refresh();
+    f.session.setValue(box.name, 'After page teardown');
+    f.session.scheduleAutosave(20, 10_000);
+    await pause(60);
+    assert.equal(f.writes(), 3);
+    assert.equal((await readTextPdf(f.bytes())).fields[0]!.value, 'After page teardown');
+  } finally {
+    f.dispose();
+  }
+});

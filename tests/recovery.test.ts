@@ -331,3 +331,71 @@ test('a valid alternate journal survives a non-Error failure reading the other s
   });
   assert.deepEqual(await journal.read('draft'), { baselineHash, bytes });
 });
+
+test('binary draft journals alternate slots, clear older slots first, and read legacy JSON drafts', async () => {
+  const files = new Map<string, Uint8Array>();
+  const reads: string[] = [];
+  const removed: string[] = [];
+  const decoder = new TextDecoder();
+  const encoder = new TextEncoder();
+  const journal = new DraftJournal({
+    exists: async (path) => files.has(path),
+    read: async (path) => {
+      reads.push(path);
+      return decoder.decode(files.get(path)!);
+    },
+    write: async (path, text) => {
+      files.set(path, encoder.encode(text));
+    },
+    readBinary: async (path) => {
+      reads.push(path);
+      return files.get(path)!.slice().buffer;
+    },
+    writeBinary: async (path, data) => {
+      files.set(path, new Uint8Array(data).slice());
+    },
+    remove: async (path) => {
+      removed.push(path);
+      files.delete(path);
+    },
+  });
+  const baselineHash = await hash(new Uint8Array([1, 2]));
+  const first = new Uint8Array([10, 20, 30]);
+  const second = new Uint8Array([40, 50, 60, 70]);
+  await journal.write('draft', 'Doc.pdf', { baselineHash, bytes: first });
+  assert(files.has('draft'));
+  reads.length = 0;
+  await journal.clear('draft');
+  assert.deepEqual(removed, ['draft']);
+  assert.deepEqual(reads, [], 'single-slot clear must not read or hash draft payloads');
+
+  removed.length = 0;
+  await journal.write('draft', 'Doc.pdf', { baselineHash, bytes: first });
+  await journal.write('draft', 'Doc.pdf', { baselineHash, bytes: second });
+  assert(files.has('draft') && files.has('draft.previous'));
+  assert.deepEqual(await journal.read('draft'), { baselineHash, bytes: second });
+
+  // Torn newest slot falls back to the older verified binary slot.
+  files.set('draft.previous', encoder.encode('PFS-DRAFT-2\n{broken'));
+  assert.deepEqual(await journal.read('draft'), { baselineHash, bytes: first });
+
+  // Restore second slot and verify two-slot clear removes the older slot first.
+  await journal.write('draft', 'Doc.pdf', { baselineHash, bytes: second });
+  await journal.clear('draft');
+  assert.deepEqual(removed, ['draft', 'draft.previous']);
+
+  // Legacy v1 base64-JSON drafts remain readable through binary-capable stores.
+  const legacyBytes = new Uint8Array([7, 8, 9]);
+  files.set(
+    'draft',
+    encoder.encode(
+      JSON.stringify({
+        baselineHash,
+        pdf: btoa(String.fromCharCode(...legacyBytes)),
+        pdfHash: await hash(legacyBytes),
+        sequence: 1,
+      }),
+    ),
+  );
+  assert.deepEqual(await journal.read('draft'), { baselineHash, bytes: legacyBytes });
+});

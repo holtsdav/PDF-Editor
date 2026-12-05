@@ -88,6 +88,11 @@ export interface TextChanges {
   deletedStrokes: Set<string>;
   formats: Map<string, TextFormat>;
 }
+export interface WrittenTextPdf {
+  bytes: Uint8Array;
+  persistedFieldNames: string[];
+  strokeAnnotationIds: Map<string, string | undefined>;
+}
 
 async function loadWritable(bytes: Uint8Array): Promise<PDFDocument> {
   const pdf = await loadPdfDocument(bytes);
@@ -97,6 +102,7 @@ async function loadWritable(bytes: Uint8Array): Promise<PDFDocument> {
   }
   const pending = pdf.context.enumerateIndirectObjects().map(([, object]) => object);
   const visited = new Set();
+  let visitedObjects = 0;
   while (pending.length) {
     const object = pending.pop()!;
     if (visited.has(object)) {
@@ -116,6 +122,9 @@ async function loadWritable(bytes: Uint8Array): Promise<PDFDocument> {
     }
     if (object instanceof PDFArray) {
       pending.push(...object.asArray());
+    }
+    if (++visitedObjects % 2000 === 0) {
+      await new Promise<void>((resolve) => globalThis.setTimeout(resolve, 0));
     }
   }
   validateTree(pdf, pdf.catalog.lookup(PDFName.of('Pages')), 'page');
@@ -500,11 +509,11 @@ export async function readTextPdf(bytes: Uint8Array): Promise<TextSnapshot> {
 }
 
 /** Always serializes the session seed plus its complete change set, preventing repeated font/field accumulation. */
-export async function writeTextPdf(
+export async function writeTextPdfResult(
   seed: Uint8Array,
   changes: TextChanges,
   fontBytes: PdfFonts,
-): Promise<Uint8Array> {
+): Promise<WrittenTextPdf> {
   const pdf = await loadWritable(seed);
   pdf.registerFontkit(fontkit);
   const form = pdf.getForm();
@@ -784,7 +793,7 @@ export async function writeTextPdf(
         .forEach((widget, index) => widget.setDefaultAppearance(widgetDas[index]!));
     }
   }
-  writeInk(pdf, changes.strokes, changes.deletedStrokes);
+  writeInk(pdf, changes.strokes, changes.deletedStrokes, replaced);
   await pdf.flush();
   // Embedded fonts may only resolve after flush; expand the captured refs then.
   pruneReplacedObjects(pdf, referencedObjects(pdf, [...replaced]));
@@ -794,7 +803,7 @@ export async function writeTextPdf(
   if (verified.getPageCount() !== pdf.getPageCount()) {
     throw new Error('PDF page verification failed.');
   }
-  verifyInk(verified, changes.strokes, changes.deletedStrokes);
+  const savedStrokes = verifyInk(verified, changes.strokes, changes.deletedStrokes);
   for (const [name, value] of changes.values) {
     if (changes.deleted.has(name)) {
       continue;
@@ -889,7 +898,26 @@ export async function writeTextPdf(
       throw new Error(`PDF ruled layout verification failed for ${name}.`);
     }
   }
-  return bytes;
+  return {
+    bytes,
+    persistedFieldNames: verified
+      .getForm()
+      .getFields()
+      .filter((field): field is PDFTextField => field instanceof PDFTextField)
+      .map((field) => field.getName()),
+    strokeAnnotationIds: new Map(
+      [...savedStrokes.values()].map((stroke) => [stroke.id, stroke.annotationId]),
+    ),
+  };
+}
+
+/** Serialize and verify the session seed plus its complete change set. */
+export async function writeTextPdf(
+  seed: Uint8Array,
+  changes: TextChanges,
+  fontBytes: PdfFonts,
+): Promise<Uint8Array> {
+  return (await writeTextPdfResult(seed, changes, fontBytes)).bytes;
 }
 
 /** Display copy only: keep foreign annotations and editable widgets; own ink is painted live. */
