@@ -40,6 +40,12 @@ Requires **Obsidian 1.13.7+**, desktop only. Windows support is unverified.
 
 ## Changelog
 
+### 0.8.3
+
+- Kept drawing, typing and autosave responsive on larger PDFs by deferring autosave during active pen strokes and IME composition, removing redundant save verification reads and speeding up recovery draft I/O.
+- Improved compatibility with PDFs containing zero-offset index entries, hybrid or compressed cross-reference streams, indirect stream lengths, wide footer gaps and missing footers.
+- Kept retired objects absent and rejected unverifiable stream lengths or malformed indexes before writing.
+
 ### 0.8.2
 
 - Text alignment, letter spacing and line spacing with compact controls.
