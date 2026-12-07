@@ -725,9 +725,14 @@ export class TextSession {
    * Remove the selected parts of highlights on a page as one undo step. Marks left
    * without any highlighted text are deleted; the rest keep their colour and comment.
    */
-  eraseHighlights(page: number, cuts: Rect[], kind: TextMarkKind = 'highlight'): number {
+  eraseHighlights(
+    page: number,
+    cuts: Rect[],
+    kind: TextMarkKind = 'highlight',
+    keep: ReadonlySet<string> = new Set(),
+  ): number {
     this.assertEditable();
-    const touched = this.highlightsAt(page, cuts, kind);
+    const touched = this.highlightsAt(page, cuts, kind).filter((mark) => !keep.has(mark.id));
     if (!touched.length) {
       return 0;
     }

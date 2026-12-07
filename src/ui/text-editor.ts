@@ -3350,7 +3350,13 @@ export class TextEditor extends Component {
             comment = [...new Set(partial.map((mark) => mark.comment.trim()).filter(Boolean))].join(
               '\n\n',
             );
-            session.eraseHighlights(entry.page.number, quads);
+            // Trim them against the whole selection so no old colour stays inside it.
+            session.eraseHighlights(
+              entry.page.number,
+              rects,
+              'highlight',
+              new Set(whole.map((mark) => mark.id)),
+            );
           } else {
             session.eraseHighlights(entry.page.number, rects);
             if (mode === 'toggle' || sameColour) {

@@ -2400,6 +2400,38 @@ test('selected PDF text is highlighted, commented and saved; notes are placed wi
       ],
     );
     assert.equal(saved.getPageCount(), 1);
+
+    // Overlapping highlights: re-colouring 50–200 keeps no old colour inside the selection.
+    for (const mark of [...f.session.snapshot.marks!]) {
+      f.session.deleteMark(mark.id);
+    }
+    const yellow: [number, number, number] = [1, 0.85, 0.1];
+    const first = f.session.addMark({
+      page: 1,
+      kind: 'highlight',
+      quads: [[50, 686, 150, 700]],
+      color: yellow,
+    });
+    f.session.addMark({ page: 1, kind: 'highlight', quads: [[100, 686, 250, 700]], color: yellow });
+    f.editor.refresh();
+    Object.assign(f.doc.defaultView!.Range.prototype, {
+      getClientRects: () => [
+        { left: 50, right: 200, top: 100, bottom: 114, width: 150, height: 14 },
+      ],
+    });
+    selection.removeAllRanges();
+    selection.addRange(range);
+    f.pointer(span, 'pointerup');
+    await pause(5);
+    f.doc.querySelectorAll<HTMLButtonElement>('.pfs-selection-bar .pfs-mark-swatch')[2]!.click();
+    assert.deepEqual(
+      f.session.snapshot.marks!.map((mark) => [mark.id === first.id, mark.quads, mark.color]),
+      [
+        [true, [[50, 686, 150, 700]], [0.45, 0.75, 1]],
+        [false, [[200, 686, 250, 700]], yellow],
+        [false, [[150, 686, 200, 700]], [0.45, 0.75, 1]],
+      ],
+    );
   } finally {
     f.dispose();
   }
