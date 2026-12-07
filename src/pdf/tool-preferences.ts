@@ -24,8 +24,6 @@ export interface ToolPreferences {
   snapToText: boolean;
   autoDetectLines: boolean;
   flowAnswerLines: boolean;
-  /** Replace the native viewer for every PDF. Off keeps Obsidian's viewer (and plugins such as PDF++) until editing is switched on. */
-  openInEditor: boolean;
   /** New highlights' strength in percent (saved as the annotation's opacity). */
   highlightOpacity: number;
   /** Pause after the last edit before saving automatically, in milliseconds. */
@@ -55,7 +53,6 @@ export function loadToolPreferences(value: unknown): ToolPreferences {
     snapToText: false,
     autoDetectLines: false,
     flowAnswerLines: true,
-    openInEditor: false,
     highlightOpacity: 45,
     autosaveDelay: 1500,
   };
@@ -153,7 +150,6 @@ export function loadToolPreferences(value: unknown): ToolPreferences {
     'snapToText',
     'autoDetectLines',
     'flowAnswerLines',
-    'openInEditor',
   ] as const) {
     if (typeof saved[key] === 'boolean') {
       result[key] = saved[key];

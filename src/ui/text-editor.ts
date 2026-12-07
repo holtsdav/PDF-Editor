@@ -2491,9 +2491,6 @@ export class TextEditor extends Component {
       this.register(() => modal.close());
       modal.open();
     });
-    item('exit', "Open in Obsidian's PDF viewer", 'book-open', () =>
-      commands?.executeCommandById('pdf-editor:toggle-pdf-editing'),
-    );
     const bounds = anchor.getBoundingClientRect();
     menu.showAtPosition({ x: bounds.left, y: bounds.bottom }, anchor.ownerDocument);
   }
@@ -4218,7 +4215,7 @@ export class TextEditor extends Component {
     }
     event.preventDefault();
     event.stopImmediatePropagation();
-    void this.placeImageBlob(file);
+    void this.placeImageBlob(file, undefined, this.pasteGuard(true));
   }
 
   /** Keys for a selected picture, and Ctrl+V when the host swallows the paste event. */
@@ -4229,6 +4226,7 @@ export class TextEditor extends Component {
     const key = event.key.toLowerCase();
     if (mod && key === 'v' && !event.altKey && !event.shiftKey && this.ownsPaste(event.target)) {
       const pressed = Date.now();
+      const guard = this.pasteGuard(true);
       view.setTimeout(() => {
         if (
           this.pasteSeen >= pressed ||
@@ -4237,7 +4235,7 @@ export class TextEditor extends Component {
         ) {
           return;
         }
-        void this.pasteClipboardImage(undefined, true);
+        void this.pasteClipboardImage(undefined, true, guard);
       }, 120);
     }
     const id = this.selectedImage;
@@ -4401,13 +4399,14 @@ export class TextEditor extends Component {
   private async pasteClipboardImage(
     target?: { page: number; at: Point },
     quiet = false,
+    guard = this.pasteGuard(false),
   ): Promise<boolean> {
     const clipboard = this.native.element.ownerDocument.defaultView?.navigator.clipboard;
     try {
       for (const item of (await clipboard?.read()) ?? []) {
         const type = item.types.find((entry) => entry.startsWith('image/'));
         if (type) {
-          await this.placeImageBlob(await item.getType(type), target);
+          await this.placeImageBlob(await item.getType(type), target, guard);
           return true;
         }
       }
@@ -4423,24 +4422,58 @@ export class TextEditor extends Component {
   }
 
   private chooseImageFile(target?: { page: number; at: Point }): void {
+    const guard = this.pasteGuard(false);
     const input = this.native.element.ownerDocument.createElement('input');
     input.type = 'file';
     input.accept = 'image/*';
     input.addEventListener('change', () => {
       const file = input.files?.[0];
       if (file) {
-        void this.placeImageBlob(file, target);
+        void this.placeImageBlob(file, target, guard);
       }
     });
     input.click();
   }
 
-  private async placeImageBlob(blob: Blob, target?: { page: number; at: Point }): Promise<void> {
+  private async placeImageBlob(
+    blob: Blob,
+    target: { page: number; at: Point } | undefined,
+    guard: () => boolean,
+  ): Promise<void> {
     try {
-      this.placeImage(await this.pictureBytes(blob), target);
+      const bytes = await this.pictureBytes(blob);
+      if (guard()) {
+        this.placeImage(bytes, target);
+      }
     } catch (error) {
       this.showError(error);
     }
+  }
+
+  /**
+   * Reading the clipboard and decoding a picture are asynchronous. Drop the result if the
+   * document was replaced meanwhile, and for keyboard pastes also if focus or the
+   * selected object changed.
+   */
+  private pasteGuard(strict: boolean): () => boolean {
+    const session = this.session;
+    const doc = this.native.element.ownerDocument;
+    const focused = doc.activeElement;
+    const selection = this.selectionKey();
+    return () =>
+      this.loaded &&
+      this.session === session &&
+      (!strict || (doc.activeElement === focused && this.selectionKey() === selection));
+  }
+
+  private selectionKey(): string {
+    return JSON.stringify([
+      this.selected,
+      this.selectedStroke,
+      this.selectedShape,
+      this.selectedImage,
+      this.selectedObjects().map((object) => `${object.kind}:${object.id}`),
+    ]);
   }
 
   /**

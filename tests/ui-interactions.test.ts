@@ -2654,7 +2654,20 @@ test('shapes are drawn by dragging, then selected, moved, resized, restyled and 
     // Pressing repaints the selection, so later events come from wherever the pointer is.
     f.pointer(hit, 'pointerdown', 150, 130);
     f.pointer(f.doc.body, 'pointermove', 170, 140);
+    // Autosave waits while a shape is held, like a pen stroke.
+    f.session.scheduleAutosave(20, 10_000);
+    await pause(50);
+    assert.equal(f.writes(), 0);
     f.pointer(f.doc.body, 'pointerup', 170, 140);
+    assert.deepEqual(f.session.snapshot.shapes![0]!.box, [120, 630, 220, 690]);
+    f.session.scheduleAutosave(20, 10_000);
+    await pause(60);
+    assert.equal(f.writes(), 1);
+    // Leaving the window mid-drag cancels it instead of deferring autosave forever.
+    f.pointer(f.doc.querySelector('.pfs-shape-hit')!, 'pointerdown', 170, 140);
+    f.pointer(f.doc.body, 'pointermove', 180, 150);
+    f.doc.defaultView!.dispatchEvent(new f.doc.defaultView!.Event('blur'));
+    f.pointer(f.doc.body, 'pointerup', 180, 150);
     assert.deepEqual(f.session.snapshot.shapes![0]!.box, [120, 630, 220, 690]);
     // Resize from the south-east handle.
     const se = f.doc.querySelector('.pfs-shape-handle[data-handle="se"]')!;
@@ -2954,6 +2967,15 @@ test('pasted pictures are placed, moved, resized, turned, locked and saved', asy
     // A 200 × 100 px screenshot pasted onto the page becomes a 150 × 75 pt picture.
     const paste = new f.doc.defaultView!.Event('paste', { bubbles: true, cancelable: true });
     const file = new f.doc.defaultView!.File([png(200, 100)], 'shot.png', { type: 'image/png' });
+    // A paste is dropped when focus moves before the picture has been read.
+    const stale = new f.doc.defaultView!.Event('paste', { bubbles: true, cancelable: true });
+    Object.defineProperty(stale, 'clipboardData', { value: { files: [file] } });
+    layer.dispatchEvent(stale);
+    const elsewhere = f.doc.body.appendChild(f.doc.createElement('input'));
+    elsewhere.focus();
+    await pause(20);
+    assert.equal(f.session.snapshot.images?.length ?? 0, 0);
+    elsewhere.remove();
     Object.defineProperty(paste, 'clipboardData', { value: { files: [file] } });
     layer.dispatchEvent(paste);
     assert.equal(paste.defaultPrevented, true);

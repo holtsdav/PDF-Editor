@@ -34,6 +34,8 @@ export class ImageLayer {
   private session: TextSession;
   private options: ImageOptions;
   private gesture?: Gesture;
+  /** Holds autosave off while a picture is moved or resized. */
+  private releaseGesture?: () => void;
   private signature = '';
   private cleanups: (() => void)[] = [];
 
@@ -86,6 +88,8 @@ export class ImageLayer {
         ...(anchor ? { anchor } : {}),
         free: event.shiftKey,
       };
+      this.endGesture();
+      this.releaseGesture = this.session.beginGesture();
     });
     listen(doc, 'pointermove', (event) => {
       if (this.gesture?.pointer === event.pointerId) {
@@ -111,18 +115,36 @@ export class ImageLayer {
           this.options.error(error);
         }
       }
+      this.endGesture();
       this.paint(true);
     });
-    listen(doc, 'pointercancel', () => {
+    const cancel = () => {
+      if (!this.gesture) {
+        return;
+      }
       this.gesture = undefined;
+      this.endGesture();
       this.paint(true);
-    });
+    };
+    listen(doc, 'pointercancel', cancel);
+    // A pointerup outside the window never arrives: cancel instead of deferring autosave.
+    if (doc.defaultView) {
+      listen(doc.defaultView, 'blur', cancel);
+    }
+  }
+
+  private endGesture(): void {
+    const release = this.releaseGesture;
+    this.releaseGesture = undefined;
+    release?.();
   }
 
   dispose(): void {
     for (const cleanup of this.cleanups.splice(0)) {
       cleanup();
     }
+    this.gesture = undefined;
+    this.endGesture();
     this.element.remove();
   }
 

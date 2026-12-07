@@ -51,6 +51,8 @@ export class ShapeLayer {
   private session: TextSession;
   private options: ShapeOptions;
   private gesture?: Gesture;
+  /** Holds autosave off while a shape is drawn, moved or resized. */
+  private releaseGesture?: () => void;
   private signature = '';
   private cleanups: (() => void)[] = [];
 
@@ -92,6 +94,7 @@ export class ShapeLayer {
         end: point,
         shift: event.shiftKey,
       };
+      this.holdGesture();
       layer.setPointerCapture(event.pointerId);
     });
     // Moving and resizing: shapes and handles receive pointers in the select tool.
@@ -119,6 +122,7 @@ export class ShapeLayer {
             shift: event.shiftKey,
           }
         : { type: 'move', pointer: event.pointerId, id, from: point, to: point };
+      this.holdGesture();
     });
     const move = (event: PointerEvent) => {
       const gesture = this.gesture;
@@ -148,23 +152,45 @@ export class ShapeLayer {
       } catch (error) {
         this.options.error(error);
       }
+      this.endGesture();
       this.paint(true);
     };
     // Follow the pointer on the document: repainting replaces the shape element that was
     // pressed, so listeners on it (or its pointer capture) would lose the gesture.
     const cancel = () => {
+      if (!this.gesture) {
+        return;
+      }
       this.gesture = undefined;
+      this.endGesture();
       this.paint(true);
     };
     listen(doc, 'pointermove', move);
     listen(doc, 'pointerup', up);
     listen(doc, 'pointercancel', cancel);
+    // A pointerup outside the window never arrives: cancel instead of deferring autosave.
+    if (doc.defaultView) {
+      listen(doc.defaultView, 'blur', cancel);
+    }
+  }
+
+  private holdGesture(): void {
+    this.endGesture();
+    this.releaseGesture = this.session.beginGesture();
+  }
+
+  private endGesture(): void {
+    const release = this.releaseGesture;
+    this.releaseGesture = undefined;
+    release?.();
   }
 
   dispose(): void {
     for (const cleanup of this.cleanups.splice(0)) {
       cleanup();
     }
+    this.gesture = undefined;
+    this.endGesture();
     this.svg.remove();
     this.live.remove();
   }

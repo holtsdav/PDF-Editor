@@ -37,11 +37,6 @@ export class PdfSettingsTab extends PluginSettingTab {
         type: 'group',
         heading: 'General',
         items: [
-          this.toggle(
-            'openInEditor',
-            'Open every PDF in PDF Editor',
-            "Off: PDFs open in Obsidian's own viewer, so viewer plugins such as PDF++ keep working. Switch editing on for one PDF with the pencil button in its tab header, the file menu or the command palette. On: every PDF opens in the editor.",
-          ),
           this.slider(
             'autosaveDelay',
             'Autosave delay',
@@ -251,8 +246,7 @@ export class PdfSettingsTab extends PluginSettingTab {
       | 'floatingToolbar'
       | 'autoDetectLines'
       | 'flowAnswerLines'
-      | 'keepOriginalBackups'
-      | 'openInEditor',
+      | 'keepOriginalBackups',
     name: string,
     desc: string,
   ): SettingDefinition {
@@ -299,7 +293,6 @@ export class PdfSettingsTab extends PluginSettingTab {
       | 'autoDetectLines'
       | 'flowAnswerLines'
       | 'keepOriginalBackups'
-      | 'openInEditor'
       | 'toolbarTopOffset'
       | 'autoDetectPageLimit'
       | 'highlightOpacity'

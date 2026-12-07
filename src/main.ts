@@ -48,26 +48,6 @@ export default class PdfEditor extends Plugin {
   private backups: Record<string, BackupRecord> = {};
   private preferences = loadToolPreferences(null);
   private persistence: Promise<void> = Promise.resolve();
-  /** Per-PDF choice made in this session; falls back to the openInEditor preference. */
-  private editingOverrides = new Map<string, boolean>();
-  private headerActions = new WeakMap<View, HTMLElement>();
-
-  private wantsEditor(file: TFile): boolean {
-    return this.editingOverrides.get(file.path) ?? this.sessions.preferences.openInEditor;
-  }
-
-  private toggleEditing(file: TFile): void {
-    const next = !this.wantsEditor(file);
-    this.editingOverrides.set(file.path, next);
-    this.scanEditors();
-    new Notice(
-      next
-        ? `Editing ${file.name}. Switch back to use Obsidian's viewer and PDF++.`
-        : `${file.name} is back in Obsidian's PDF viewer. Your edits were saved.`,
-    );
-  }
-
-  /** Pencil button in every PDF tab header that switches between the native viewer and the editor. */
   /** The editor in the active tab (or an embed in the active note), preferring the focused one. */
   private activeSurface(): PdfSurface | undefined {
     const container = this.app.workspace.getActiveViewOfType(View)?.containerEl;
@@ -75,34 +55,6 @@ export default class PdfEditor extends Plugin {
       (surface) => !!container && surface.isWithin(container),
     );
     return surfaces.find((surface) => surface.hasFocus()) ?? surfaces[0];
-  }
-
-  private syncHeaderActions(): void {
-    for (const leaf of this.app.workspace.getLeavesOfType('pdf')) {
-      const view = leaf.view as View & { file?: TFile | null };
-      let action = this.headerActions.get(view);
-      if (!action && typeof (view as { addAction?: unknown }).addAction === 'function') {
-        action = (
-          view as View & {
-            addAction(icon: string, title: string, callback: () => void): HTMLElement;
-          }
-        ).addAction('pencil', 'Edit in PDF Editor', () => {
-          if (view.file) {
-            this.toggleEditing(view.file);
-          }
-        });
-        this.headerActions.set(view, action);
-        this.register(() => action?.remove());
-      }
-      if (action && view.file) {
-        const on = this.wantsEditor(view.file);
-        action.toggleClass('is-active', on);
-        action.setAttribute(
-          'aria-label',
-          on ? "Open in Obsidian's PDF viewer" : 'Edit in PDF Editor',
-        );
-      }
-    }
   }
 
   async onload(): Promise<void> {
@@ -179,20 +131,6 @@ export default class PdfEditor extends Plugin {
         return true;
       },
     });
-    this.addCommand({
-      id: 'toggle-pdf-editing',
-      name: 'Toggle editing of this PDF',
-      checkCallback: (checking) => {
-        const file = this.app.workspace.getActiveFile();
-        if (file?.extension.toLowerCase() !== 'pdf') {
-          return false;
-        }
-        if (!checking) {
-          this.toggleEditing(file);
-        }
-        return true;
-      },
-    });
     // Editing actions for the PDF in the active tab or note, so they can get hotkeys.
     for (const [action, name] of [
       ['select', 'Select tool'],
@@ -260,11 +198,6 @@ export default class PdfEditor extends Plugin {
     );
     this.registerEvent(
       this.app.vault.on('rename', (file, oldPath) => {
-        const override = this.editingOverrides.get(oldPath);
-        if (override !== undefined) {
-          this.editingOverrides.delete(oldPath);
-          this.editingOverrides.set(file.path, override);
-        }
         void this.sessions.renamed(file, oldPath).catch((error) => new Notice(String(error)));
       }),
     );
@@ -273,15 +206,6 @@ export default class PdfEditor extends Plugin {
         if (!(file instanceof TFile) || file.extension.toLowerCase() !== 'pdf') {
           return;
         }
-        menu.addItem((item) =>
-          item
-            .setTitle(
-              this.wantsEditor(file) ? "Open in Obsidian's PDF viewer" : 'Edit in PDF Editor',
-            )
-            .setIcon('pencil')
-            .setSection('pdf-editor')
-            .onClick(() => this.toggleEditing(file)),
-        );
         menu.addItem((item) =>
           item
             .setTitle('Export highlights and comments to a note')
@@ -301,10 +225,8 @@ export default class PdfEditor extends Plugin {
   }
 
   private scanEditors(): void {
-    this.syncHeaderActions();
     const viewers = findNativePdfs(this.app).filter(
-      (viewer) =>
-        !isRecoveryPath(viewer.file.path, this.sessions.root) && this.wantsEditor(viewer.file),
+      (viewer) => !isRecoveryPath(viewer.file.path, this.sessions.root),
     );
     const alive = new Set(viewers.map((viewer) => viewer.identity));
     for (const [identity, recent] of this.recentEditors) {
