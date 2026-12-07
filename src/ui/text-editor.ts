@@ -438,14 +438,24 @@ export class TextEditor extends Component {
     this.listGroup.setAttribute('aria-label', 'Lists and indentation');
     this.toolbar.append(this.listGroup);
     for (const [label, icon, fallback, action] of [
-      ['Bulleted list (Ctrl+Shift+8)', 'list', '•', (e: TextEdit) => toggleList(e, 'bullet')],
       [
-        'Numbered list (Ctrl+Shift+7)',
+        withKeys('Bulleted list', 'Mod+Shift+8'),
+        'list',
+        '•',
+        (e: TextEdit) => toggleList(e, 'bullet'),
+      ],
+      [
+        withKeys('Numbered list', 'Mod+Shift+7'),
         'list-ordered',
         '1.',
         (e: TextEdit) => toggleList(e, 'number'),
       ],
-      ['Decrease indent (Shift+Tab)', 'indent-decrease', '⇤', (e: TextEdit) => indent(e, -1)],
+      [
+        withKeys('Decrease indent', 'Shift+Tab'),
+        'indent-decrease',
+        '⇤',
+        (e: TextEdit) => indent(e, -1),
+      ],
       ['Increase indent (Tab)', 'indent-increase', '⇥', (e: TextEdit) => indent(e, 1)],
     ] as const) {
       const element = button(this.listGroup, label, icon, () => this.listAction(action));
