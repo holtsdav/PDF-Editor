@@ -2345,6 +2345,22 @@ test('selected PDF text is highlighted, commented and saved; notes are placed wi
       f.session.snapshot.marks!.map((mark) => [mark.id, mark.comment, mark.color]),
       [[commented, 'Prüfungsrelevant', [0.45, 0.75, 1]]],
     );
+    // A wider selection re-colours the highlight and marks the extra words too.
+    selection.removeAllRanges();
+    selection.addRange(range);
+    Object.assign(f.doc.defaultView!.Range.prototype, {
+      getClientRects: () => [
+        { left: 50, right: 300, top: 100, bottom: 114, width: 250, height: 14 },
+      ],
+    });
+    f.pointer(span, 'pointerup');
+    await pause(5);
+    f.doc.querySelectorAll<HTMLButtonElement>('.pfs-selection-bar .pfs-mark-swatch')[1]!.click();
+    const wider = f.session.snapshot.marks!;
+    assert.deepEqual(
+      wider.map((mark) => [mark.quads, mark.comment, mark.color]),
+      [[[[50, 686, 300, 700]], 'Prüfungsrelevant', [0.45, 0.9, 0.45]]],
+    );
 
     // Note tool: click places a note and opens its comment box.
     f.tool('Note');

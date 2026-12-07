@@ -3329,9 +3329,13 @@ export class TextEditor extends Component {
             mark.color.every((value, i) => Math.abs(value - this.markColor[i]!) < 0.001),
           );
           if (mode === 'color' && !sameColour) {
-            // Re-colour highlights covered by the selection in place, keeping their
+            // Selection and highlights cover the same text: re-colour in place, keeping
             // comments (and for other apps' highlights, author and replies).
-            if (existing.every((mark) => !subtractQuads(mark.quads, rects).length)) {
+            const covered = existing.flatMap((mark) => mark.quads);
+            if (
+              existing.every((mark) => !subtractQuads(mark.quads, rects).length) &&
+              !subtractQuads(rects, covered).length
+            ) {
               for (const mark of existing) {
                 session.updateMark(mark.id, { color: this.markColor });
               }
