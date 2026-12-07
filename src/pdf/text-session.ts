@@ -792,6 +792,10 @@ export class TextSession {
     if (!mark || mark.kind === kind || !isTextMark(mark.kind)) {
       return undefined;
     }
+    if (mark.foreign) {
+      // Replacing another app's annotation would drop its author and replies.
+      throw new Error('Highlights made in other apps cannot be converted.');
+    }
     const next: PdfMark = {
       id: `${MARK_PREFIX}${crypto.randomUUID()}`,
       page: mark.page,
@@ -1411,7 +1415,10 @@ export class TextSession {
     return !this.conflicted && !this.replacing && !this.inkAction;
   }
 
-  private objectItems(objects: PdfObject[]): { object: PdfObject; page: number; rect: Rect }[] {
+  private objectItems(
+    objects: PdfObject[],
+    copying = false,
+  ): { object: PdfObject; page: number; rect: Rect }[] {
     this.assertAvailable();
     if (this.conflicted || this.inkAction) {
       throw new Error('Finish the current gesture or reload the PDF before editing a group.');
@@ -1436,14 +1443,15 @@ export class TextSession {
         }
         if (object.kind === 'shape') {
           const shape = this.snapshot.shapes?.find((item) => item.id === object.id);
-          if (!shape || shape.locked) {
+          // Locked objects can be copied, not changed.
+          if (!shape || (shape.locked && !copying)) {
             throw new Error('This shape cannot be edited as part of a group.');
           }
           return { object, page: shape.page, rect: shapeArea(shape) };
         }
         if (object.kind === 'image') {
           const image = this.snapshot.images?.find((item) => item.id === object.id);
-          if (!image || image.locked) {
+          if (!image || (image.locked && !copying)) {
             throw new Error('This picture cannot be edited as part of a group.');
           }
           return { object, page: image.page, rect: [...image.box] as Rect };
@@ -1459,7 +1467,7 @@ export class TextSession {
       });
   }
   copyObjects(objects: PdfObject[]): CopiedPdfObject[] {
-    return this.objectItems(objects).map(({ object, page, rect }) => {
+    return this.objectItems(objects, true).map(({ object, page, rect }) => {
       if (object.kind === 'text') {
         const field = this.snapshot.fields.find((field) => field.name === object.id)!;
         return {
@@ -1527,8 +1535,12 @@ export class TextSession {
         item.rect[1] < bounds[1] ||
         item.rect[2] > bounds[2] ||
         item.rect[3] > bounds[3] ||
-        item.rect[2] <= item.rect[0] ||
-        item.rect[3] <= item.rect[1]
+        // Horizontal and vertical lines cover no area in one direction.
+        (item.kind === 'shape'
+          ? item.rect[2] < item.rect[0] ||
+            item.rect[3] < item.rect[1] ||
+            (item.rect[2] === item.rect[0] && item.rect[3] === item.rect[1])
+          : item.rect[2] <= item.rect[0] || item.rect[3] <= item.rect[1])
       ) {
         throw new Error('Copied object does not fit on this PDF page.');
       }
@@ -1902,7 +1914,20 @@ export class TextSession {
   }
 
   private cloneChanges(): TextChanges {
-    return structuredClone(this.changes);
+    const changes = structuredClone(this.changes);
+    // Writers keep annotations in the order given here: hand them stacking order, not
+    // the order of edits, so saving an edit never brings an object to the front.
+    const stacked = <T extends { id: string }>(map: Map<string, T> | undefined, list?: T[]) => {
+      if (!map || map.size < 2) {
+        return map;
+      }
+      const index = new Map((list ?? []).map((item, position) => [item.id, position]));
+      const rank = (id: string) => index.get(id) ?? Number.MAX_SAFE_INTEGER;
+      return new Map([...map].sort(([a], [b]) => rank(a) - rank(b)));
+    };
+    changes.shapes = stacked(changes.shapes, this.snapshot.shapes);
+    changes.images = stacked(changes.images, this.snapshot.images);
+    return changes;
   }
   /** Verified pending PDF in hidden storage; does not reload the displayed PDF. */
   checkpoint(): Promise<void> {

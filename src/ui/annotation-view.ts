@@ -30,11 +30,33 @@ const textCache = new Map<
   { key: string; document: Promise<TextDocument>; pages: Map<number, Promise<TextItem[]>> }
 >();
 
+/** PDF.js documents kept open for highlight text; older ones are destroyed. */
+const TEXT_CACHE_LIMIT = 2;
+
+function destroyText(entry: { document: Promise<TextDocument> }): void {
+  void entry.document.then((document) => document.destroy()).catch(() => {});
+}
+
+/** Destroy every cached PDF.js document (plugin unload). */
+export function releasePageText(): void {
+  for (const entry of textCache.values()) {
+    destroyText(entry);
+  }
+  textCache.clear();
+}
+
 async function pageText(app: App, file: TFile, page: number): Promise<TextItem[]> {
   const key = `${file.stat.mtime}:${file.stat.size}`;
   let entry = textCache.get(file.path);
+  if (entry) {
+    // Most recently used last.
+    textCache.delete(file.path);
+    textCache.set(file.path, entry);
+  }
   if (entry?.key !== key) {
-    void entry?.document.then((document) => document.destroy()).catch(() => {});
+    if (entry) {
+      destroyText(entry);
+    }
     const document = Promise.all([app.vault.readBinary(file), loadPdfJs()]).then(
       ([bytes, library]) =>
         (library as TextLibrary).getDocument({
@@ -45,6 +67,13 @@ async function pageText(app: App, file: TFile, page: number): Promise<TextItem[]
     );
     entry = { key, document, pages: new Map() };
     textCache.set(file.path, entry);
+    for (const [path, old] of textCache) {
+      if (textCache.size <= TEXT_CACHE_LIMIT) {
+        break;
+      }
+      destroyText(old);
+      textCache.delete(path);
+    }
   }
   let items = entry.pages.get(page);
   if (!items) {
@@ -125,6 +154,7 @@ export class AnnotationView extends ItemView {
   private unsubscribe?: () => void;
   private timer?: number;
   private generation = 0;
+  private closed = false;
 
   constructor(leaf: WorkspaceLeaf, host: AnnotationHost) {
     super(leaf);
@@ -142,6 +172,7 @@ export class AnnotationView extends ItemView {
   }
 
   async onOpen(): Promise<void> {
+    this.closed = false;
     this.contentEl.addClass('pfs-annotations');
     this.registerEvent(this.app.workspace.on('active-leaf-change', () => this.follow()));
     this.registerEvent(this.app.workspace.on('file-open', () => this.follow()));
@@ -156,9 +187,15 @@ export class AnnotationView extends ItemView {
   }
 
   async onClose(): Promise<void> {
+    // A render still waiting for highlights must not subscribe after closing.
+    this.closed = true;
+    this.generation++;
     this.unsubscribe?.();
+    this.unsubscribe = undefined;
+    this.session = undefined;
     if (this.timer !== undefined) {
       window.clearTimeout(this.timer);
+      this.timer = undefined;
     }
   }
 
@@ -181,6 +218,9 @@ export class AnnotationView extends ItemView {
   }
 
   private schedule(delay = 250): void {
+    if (this.closed) {
+      return;
+    }
     if (this.timer !== undefined) {
       window.clearTimeout(this.timer);
     }
@@ -215,7 +255,7 @@ export class AnnotationView extends ItemView {
       }
       return;
     }
-    if (generation !== this.generation) {
+    if (generation !== this.generation || this.closed) {
       return;
     }
     if (result.session !== this.session) {

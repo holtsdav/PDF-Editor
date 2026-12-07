@@ -221,4 +221,22 @@ test('the sidebar lists highlights by page and jumps to the page on click', asyn
   items[2]!.click();
   assert.deepEqual(revealed, [2]);
   await sidebar.onClose();
+  // A render still waiting for the session when the sidebar closes does not subscribe.
+  let subscribed = 0;
+  const late = {
+    snapshot: { marks: [] },
+    subscribe: () => {
+      subscribed++;
+      return () => {};
+    },
+  };
+  const closing = new view.AnnotationView(leaf as never, {
+    sessions: { peek: () => pause(40).then(() => late) } as never,
+    reveal: () => {},
+  });
+  await closing.onOpen();
+  await pause(10);
+  await closing.onClose();
+  await pause(60);
+  assert.equal(subscribed, 0);
 });

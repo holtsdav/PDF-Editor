@@ -281,7 +281,27 @@ async function acrobatPdf(): Promise<Uint8Array> {
       QuadPoints: [40, 112, 80, 112, 40, 100, 80, 100],
     }),
   );
-  for (const ref of [highlight, reply, note, hidden]) {
+  // Locked, and drawn over angled text: neither can be edited faithfully.
+  const locked = context.register(
+    context.obj({
+      Type: 'Annot',
+      Subtype: 'Highlight',
+      F: 128,
+      Rect: [40, 200, 120, 214],
+      QuadPoints: [40, 214, 120, 214, 40, 200, 120, 200],
+      Contents: PDFHexString.fromText('Gesperrt'),
+    }),
+  );
+  const angled = context.register(
+    context.obj({
+      Type: 'Annot',
+      Subtype: 'Highlight',
+      Rect: [40, 150, 130, 190],
+      QuadPoints: [40, 170, 120, 190, 50, 150, 130, 170],
+      Contents: PDFHexString.fromText('Schräg'),
+    }),
+  );
+  for (const ref of [highlight, reply, note, hidden, locked, angled]) {
     page.node.addAnnot(ref);
   }
   return pdf.save();
@@ -300,6 +320,8 @@ test('highlights and notes from other apps can be edited, re-coloured, trimmed a
     ],
   );
   const [highlight, note] = marks;
+  // Converting would drop the author and replies, so it is refused.
+  assert.throws(() => session.convertMark(highlight!.id, 'underline', [0, 0, 0]), /other apps/);
   session.updateMark(highlight!.id, { comment: 'Neu', color: [0.45, 0.9, 0.45] });
   session.eraseHighlights(1, [[150, 338, 200, 352]]);
   session.updateMark(note!.id, { comment: 'Erledigt' });
@@ -342,7 +364,17 @@ test('highlights and notes from other apps can be edited, re-coloured, trimmed a
     .map(
       (dict) => dict.lookupMaybe(PDFName.of('Contents'), PDFHexString)?.decodeText() ?? '(hidden)',
     );
-  assert.deepEqual(left, ['Erledigt', '(hidden)']);
+  assert.deepEqual(left, ['Erledigt', '(hidden)', 'Gesperrt', 'Schräg']);
+  const kept = after
+    .getPages()[0]!
+    .node.Annots()!
+    .asArray()
+    .map((ref) => after.context.lookup(ref, PDFDict))
+    .at(-1)!;
+  assert.equal(
+    kept.lookup(PDFName.of('QuadPoints'))!.toString(),
+    '[ 40 170 120 190 50 150 130 170 ]',
+  );
 });
 
 test('underline and strikethrough are standard annotations that toggle off again', async () => {

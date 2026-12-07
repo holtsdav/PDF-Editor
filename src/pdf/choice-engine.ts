@@ -50,7 +50,8 @@ export interface ChoiceField {
   widgets: ChoiceWidget[];
 }
 
-const HIDDEN_FLAGS = 1 | 2 | 32 | 256;
+// Hidden, no-view, read-only, locked, toggle-no-view and locked-contents widgets, as for text fields.
+const HIDDEN_FLAGS = 1 | 2 | 32 | 64 | 128 | 256 | 512;
 // ZapfDingbats captions commonly used by form authors for button marks.
 const MARKS: Record<string, string> = {
   '4': '✔',

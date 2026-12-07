@@ -215,4 +215,31 @@ test('bringing a shape to the front or back is saved as annotation order', async
     session.snapshot.shapes!.map((shape) => shape.id),
     [ids[1], ids[2], ids[0]],
   );
+  await session.save();
+  // After reopening, restyling the front shape and then the back one keeps every shape
+  // in its place instead of bringing the edited ones to the front.
+  let saved = bytes();
+  const reopened = await TextSession.open(
+    {
+      read: async () => saved.slice(),
+      write: async (value) => {
+        saved = value.slice();
+      },
+      backup: async () => '',
+    },
+    font,
+  );
+  reopened.updateShape(ids[0]!, { color: [0, 0.5, 0] });
+  reopened.updateShape(ids[1]!, { color: [0, 0, 0.5] });
+  await reopened.save();
+  assert.deepEqual(
+    (await readTextPdf(saved)).shapes!.map((shape) => shape.id),
+    [ids[1], ids[2], ids[0]],
+  );
+  reopened.reorder('shape', ids[1]!, 'front');
+  await reopened.save();
+  assert.deepEqual(
+    (await readTextPdf(saved)).shapes!.map((shape) => shape.id),
+    [ids[2], ids[0], ids[1]],
+  );
 });

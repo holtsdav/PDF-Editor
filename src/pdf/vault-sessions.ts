@@ -8,6 +8,7 @@ import { loadToolPreferences } from './tool-preferences.ts';
 import type { ToolPreferences } from './tool-preferences';
 import { migrateRecovery } from './recovery-migration.ts';
 import { DraftJournal } from './draft-journal.ts';
+import { releaseImages } from './image-engine.ts';
 
 export function arrayBuffer(bytes: Uint8Array): ArrayBuffer {
   return bytes.slice().buffer;
@@ -109,6 +110,9 @@ export class VaultSessions {
           this.sessions.get(file) === pending
         ) {
           this.sessions.delete(file);
+          if (!this.sessions.size) {
+            releaseImages();
+          }
         }
       } catch {
         /* Keep failed or conflicted sessions available for recovery. */

@@ -23,8 +23,8 @@ import { ruledAnswerBlock } from '../pdf/ruled-text';
 import { labelOverlay } from './overlay-label';
 import { setAttr, setProp, setStyle, setText } from './dom';
 import type { ChoiceField, ChoiceWidget } from '../pdf/choice-engine';
-import { isTextMark, lineQuads, textLine } from '../pdf/mark-engine';
-import { markCallout } from '../pdf/mark-export';
+import { isTextMark, lineQuads, subtractQuads, textLine } from '../pdf/mark-engine';
+import { markCallout, textInBoxes } from '../pdf/mark-export';
 import type { MarkKind, TextMarkKind } from '../pdf/mark-engine';
 import { continueList, indent, toggleList } from '../pdf/list-format';
 import type { TextEdit } from '../pdf/list-format';
@@ -110,7 +110,6 @@ interface ObjectCopy {
 }
 let copiedObjects: ObjectCopy | undefined;
 /** A shape copied with the context menu or Ctrl+C; cleared when objects are copied. */
-let copiedShape: PdfShape | undefined;
 /** The last picture copied here: a matching clipboard picture keeps its size and turn. */
 let copiedImage: PdfImage | undefined;
 type ContextTarget =
@@ -595,7 +594,7 @@ export class TextEditor extends Component {
           !event.altKey &&
           !event.shiftKey &&
           ['c', 'x', 'v', 'd'].includes(clip) &&
-          (clip !== 'v' || !!copiedShape || !!copiedObjects) &&
+          (clip !== 'v' || !!copiedObjects) &&
           !(
             target instanceof doc.defaultView!.Element &&
             target.closest('input, textarea, select, [contenteditable="true"]')
@@ -809,6 +808,8 @@ export class TextEditor extends Component {
           this.selection?.clear();
           for (const entry of this.layers.values()) {
             entry.ink.cancel();
+            entry.shapes?.cancel();
+            entry.images?.cancel();
             entry.cancelPlacement?.();
             for (const control of entry.controls.values()) {
               control.cancel?.();
@@ -1194,6 +1195,8 @@ export class TextEditor extends Component {
     for (const entry of this.layers.values()) {
       entry.cancelPlacement?.();
       entry.ink.cancel();
+      entry.shapes?.cancel();
+      entry.images?.cancel();
       for (const control of entry.controls.values()) {
         control.cancel?.();
       }
@@ -2611,6 +2614,8 @@ export class TextEditor extends Component {
           (!!active && entry.layer.contains(active)) ||
           entry.placing?.() ||
           entry.ink.interacting ||
+          entry.shapes?.interacting ||
+          entry.images?.interacting ||
           [...entry.controls.values()].some((control) => control.preview))
       ) {
         requested.add(entry.page.div);
@@ -3318,10 +3323,25 @@ export class TextEditor extends Component {
           opened = { entry, id: existing[0]!.id };
           continue;
         }
+        let comment = '';
         if (existing.length) {
           const sameColour = existing.every((mark) =>
             mark.color.every((value, i) => Math.abs(value - this.markColor[i]!) < 0.001),
           );
+          if (mode === 'color' && !sameColour) {
+            // Re-colour highlights covered by the selection in place, keeping their
+            // comments (and for other apps' highlights, author and replies).
+            if (existing.every((mark) => !subtractQuads(mark.quads, rects).length)) {
+              for (const mark of existing) {
+                session.updateMark(mark.id, { color: this.markColor });
+              }
+              opened = { entry, id: existing[0]!.id };
+              continue;
+            }
+            comment = [
+              ...new Set(existing.map((mark) => mark.comment.trim()).filter(Boolean)),
+            ].join('\n\n');
+          }
           session.eraseHighlights(entry.page.number, rects);
           if (mode === 'toggle' || sameColour) {
             continue;
@@ -3333,6 +3353,7 @@ export class TextEditor extends Component {
           quads: rects,
           color: this.markColor,
           opacity: this.sessions.preferences.highlightOpacity / 100,
+          ...(comment ? { comment } : {}),
         });
         opened = { entry, id: mark.id };
       }
@@ -3552,7 +3573,7 @@ export class TextEditor extends Component {
       section = name;
     };
     const page = entry.page.number;
-    const canPaste = !!copiedObjects || !!copiedShape || this.clipboardReadable();
+    const canPaste = !!copiedObjects || this.clipboardReadable();
     const paste = () => this.pasteHere(page, at);
     const arrange = (kind: 'shape' | 'image', id: string) => {
       next('arrange');
@@ -3641,7 +3662,7 @@ export class TextEditor extends Component {
           checked: color.every((value, index) => Math.abs(value - mark.color[index]!) < 0.01),
         });
       }
-      if (isTextMark(mark.kind)) {
+      if (isTextMark(mark.kind) && !mark.foreign) {
         next('edit');
         for (const [kind, title, icon] of [
           ['highlight', 'Turn into highlight', 'highlighter'],
@@ -3747,8 +3768,7 @@ export class TextEditor extends Component {
 
   /** Paste the newest copy at a point: objects copied here, else an image on the clipboard. */
   private pasteHere(page: number, at: Point): void {
-    const internal =
-      copiedShape ?? (copiedObjects && !copiedObjects.blurred ? copiedObjects : undefined);
+    const internal = copiedObjects && !copiedObjects.blurred ? copiedObjects : undefined;
     if (internal || !this.clipboardReadable()) {
       this.pasteCopied(page, at);
       return;
@@ -3865,19 +3885,22 @@ export class TextEditor extends Component {
     const origin = entry.layer.getBoundingClientRect();
     const scaleX = entry.page.viewport.width / (origin.width || entry.page.viewport.width);
     const scaleY = entry.page.viewport.height / (origin.height || entry.page.viewport.height);
-    const words: string[] = [];
-    for (const span of layer?.querySelectorAll<HTMLElement>('span') ?? []) {
-      if (span.children.length) {
-        continue;
-      }
-      const r = span.getBoundingClientRect();
-      const x = ((r.left + r.right) / 2 - origin.left) * scaleX;
-      const y = ((r.top + r.bottom) / 2 - origin.top) * scaleY;
-      if (boxes.some(([l, t, rr, b]) => x >= l && x <= rr && y >= t && y <= b)) {
-        words.push(span.textContent ?? '');
-      }
-    }
-    return normalizeSymbols(words.join(' ').replace(/\s+/g, ' ').trim());
+    // Only the covered characters of each span: a PDF.js span can hold a whole sentence.
+    const spans = [...(layer?.querySelectorAll<HTMLElement>('span') ?? [])]
+      .filter((span) => !span.children.length)
+      .map((span) => {
+        const r = span.getBoundingClientRect();
+        return {
+          text: span.textContent ?? '',
+          rect: [
+            (r.left - origin.left) * scaleX,
+            (r.top - origin.top) * scaleY,
+            (r.right - origin.left) * scaleX,
+            (r.bottom - origin.top) * scaleY,
+          ] as Rect,
+        };
+      });
+    return textInBoxes(spans, boxes);
   }
 
   private async copyMarkText(entry: PageLayer, mark: PdfMark, quote: boolean): Promise<void> {
@@ -3944,7 +3967,6 @@ export class TextEditor extends Component {
         .filter((item) => item.kind === 'text')
         .map((item) => item.value)
         .join('\n') || 'PDF Editor elements';
-    copiedShape = undefined;
     const copy: ObjectCopy = {
       token: globalThis.crypto.randomUUID(),
       objects: data,
@@ -3958,12 +3980,10 @@ export class TextEditor extends Component {
     ).catch(() => undefined);
   }
 
+  /** Shapes use the shared object clipboard, so Ctrl/Cmd+V works after a cut too. */
   private copyShape(id: string): void {
-    const shape = this.session?.snapshot.shapes?.find((item) => item.id === id);
-    if (shape) {
-      copiedShape = structuredClone(shape);
-      delete copiedShape.locked;
-      copiedObjects = undefined;
+    if (this.session?.snapshot.shapes?.some((item) => item.id === id)) {
+      this.copyObjectsFromMenu([{ kind: 'shape', id }]);
     }
   }
 
@@ -3989,10 +4009,6 @@ export class TextEditor extends Component {
   /** Paste the last copy at a PDF point (context menu) or offset from the original. */
   private pasteCopied(page: number, at?: Point): void {
     const session = this.session!;
-    if (copiedShape) {
-      this.placeShape(copiedShape, page, at);
-      return;
-    }
     const copy = copiedObjects;
     if (!copy?.objects.length) {
       return;
@@ -4114,8 +4130,15 @@ export class TextEditor extends Component {
       ...snapshot.strokes
         .filter((stroke) => stroke.page === page && !stroke.readOnly && !stroke.hidden)
         .map((stroke): PdfObject => ({ kind: 'ink', id: stroke.id })),
+      ...(snapshot.shapes ?? [])
+        .filter((shape) => shape.page === page && !shape.locked)
+        .map((shape): PdfObject => ({ kind: 'shape', id: shape.id })),
+      ...(snapshot.images ?? [])
+        .filter((image) => image.page === page && !image.locked)
+        .map((image): PdfObject => ({ kind: 'image', id: image.id })),
     ];
     this.selectedShape = undefined;
+    this.selectedImage = undefined;
     this.selectCreated(objects);
   }
 
@@ -4317,7 +4340,6 @@ export class TextEditor extends Component {
     }
     copiedImage = structuredClone(image);
     copiedObjects = undefined;
-    copiedShape = undefined;
     // Other apps receive a PNG; pasting it back here keeps size and turn.
     const view = this.native.element.ownerDocument.defaultView!;
     const clipboard = view.navigator.clipboard;
@@ -4462,17 +4484,22 @@ export class TextEditor extends Component {
 
   /**
    * Reading the clipboard and decoding a picture are asynchronous. Drop the result if the
-   * document was replaced meanwhile, and for keyboard pastes also if focus or the
+   * document was replaced or reloaded meanwhile, and for keyboard pastes also if focus or the
    * selected object changed.
    */
   private pasteGuard(strict: boolean): () => boolean {
     const session = this.session;
+    // Reload and restore replace the document inside the same session.
+    const epoch = session?.renderEpoch;
     const doc = this.native.element.ownerDocument;
     const focused = doc.activeElement;
     const selection = this.selectionKey();
     return () =>
       this.loaded &&
+      !!session &&
       this.session === session &&
+      session.renderEpoch === epoch &&
+      !session.replacing &&
       (!strict || (doc.activeElement === focused && this.selectionKey() === selection));
   }
 
@@ -5999,6 +6026,8 @@ export class TextEditor extends Component {
     this.endTextEditing();
     for (const entry of this.layers.values()) {
       entry.ink.cancel();
+      entry.shapes?.cancel();
+      entry.images?.cancel();
     }
     this.loaded = false;
     this.releaseFocus();
@@ -6045,6 +6074,8 @@ export class TextEditor extends Component {
     for (const entry of this.layers.values()) {
       entry.cancelPlacement?.();
       entry.ink.cancel();
+      entry.shapes?.cancel();
+      entry.images?.cancel();
       for (const control of entry.controls.values()) {
         control.cancel?.();
       }

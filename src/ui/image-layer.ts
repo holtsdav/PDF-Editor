@@ -118,19 +118,32 @@ export class ImageLayer {
       this.endGesture();
       this.paint(true);
     });
-    const cancel = () => {
-      if (!this.gesture) {
-        return;
-      }
-      this.gesture = undefined;
-      this.endGesture();
-      this.paint(true);
-    };
+    const cancel = () => this.cancel();
     listen(doc, 'pointercancel', cancel);
     // A pointerup outside the window never arrives: cancel instead of deferring autosave.
     if (doc.defaultView) {
       listen(doc.defaultView, 'blur', cancel);
     }
+    // Capture Escape before other key handlers can claim it while a drag is active.
+    const escape = (event: KeyboardEvent) => {
+      if (event.key === 'Escape' && this.gesture) {
+        event.preventDefault();
+        event.stopPropagation();
+        this.cancel();
+      }
+    };
+    doc.addEventListener('keydown', escape, true);
+    this.cleanups.push(() => doc.removeEventListener('keydown', escape, true));
+  }
+
+  /** Drop an unfinished drag without changing anything (Escape, tool change, zoom). */
+  cancel(): void {
+    if (!this.gesture) {
+      return;
+    }
+    this.gesture = undefined;
+    this.endGesture();
+    this.paint(true);
   }
 
   private endGesture(): void {

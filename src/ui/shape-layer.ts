@@ -157,14 +157,7 @@ export class ShapeLayer {
     };
     // Follow the pointer on the document: repainting replaces the shape element that was
     // pressed, so listeners on it (or its pointer capture) would lose the gesture.
-    const cancel = () => {
-      if (!this.gesture) {
-        return;
-      }
-      this.gesture = undefined;
-      this.endGesture();
-      this.paint(true);
-    };
+    const cancel = () => this.cancel();
     listen(doc, 'pointermove', move);
     listen(doc, 'pointerup', up);
     listen(doc, 'pointercancel', cancel);
@@ -172,11 +165,31 @@ export class ShapeLayer {
     if (doc.defaultView) {
       listen(doc.defaultView, 'blur', cancel);
     }
+    // Capture Escape before other key handlers can claim it while a drag is active.
+    const escape = (event: KeyboardEvent) => {
+      if (event.key === 'Escape' && this.gesture) {
+        event.preventDefault();
+        event.stopPropagation();
+        this.cancel();
+      }
+    };
+    doc.addEventListener('keydown', escape, true);
+    this.cleanups.push(() => doc.removeEventListener('keydown', escape, true));
   }
 
   private holdGesture(): void {
     this.endGesture();
     this.releaseGesture = this.session.beginGesture();
+  }
+
+  /** Drop an unfinished drag without changing anything (Escape, tool change, zoom). */
+  cancel(): void {
+    if (!this.gesture) {
+      return;
+    }
+    this.gesture = undefined;
+    this.endGesture();
+    this.paint(true);
   }
 
   private endGesture(): void {

@@ -8,6 +8,7 @@ import {
   colourName,
   markCallout,
   marksMarkdown,
+  textInBoxes,
   textInQuads,
   upsertBlock,
 } from '../src/pdf/mark-export.ts';
@@ -47,6 +48,16 @@ test('highlighted text is recovered from PDF.js text content, across lines and h
     'der p-Wert klein ist. Konfidenzintervalle helfen beim Verständnis.',
   );
   assert.equal(textInQuads(text, [[40, 100, 300, 114]]), '');
+  // Laid-out spans (top-down pixels) give only the covered characters of a long span.
+  const spans = [{ text: 'Only these words matter here', rect: [0, 10, 280, 24] as const }];
+  assert.equal(
+    textInBoxes(
+      spans.map((span) => ({ ...span, rect: [...span.rect] })),
+      [[0, 10, 100, 24]],
+    ),
+    'Only these',
+  );
+  assert.equal(textInBoxes([{ text: 'Elsewhere', rect: [0, 50, 90, 64] }], [[0, 10, 100, 24]]), '');
 });
 
 const mark = (over: Partial<PdfMark>): PdfMark => ({

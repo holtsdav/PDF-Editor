@@ -2334,6 +2334,17 @@ test('selected PDF text is highlighted, commented and saved; notes are placed wi
     popover.querySelector<HTMLButtonElement>('.pfs-mark-done')!.click();
     assert.equal(f.doc.querySelector('.pfs-mark-popover'), null);
     assert.ok(f.doc.querySelector('.pfs-mark-badge'), 'commented highlights show a badge');
+    // Re-colouring the whole highlight keeps it, and its comment, in place.
+    const commented = f.session.snapshot.marks![0]!.id;
+    selection.removeAllRanges();
+    selection.addRange(range);
+    f.pointer(span, 'pointerup');
+    await pause(5);
+    f.doc.querySelectorAll<HTMLButtonElement>('.pfs-selection-bar .pfs-mark-swatch')[2]!.click();
+    assert.deepEqual(
+      f.session.snapshot.marks!.map((mark) => [mark.id, mark.comment, mark.color]),
+      [[commented, 'Prüfungsrelevant', [0.45, 0.75, 1]]],
+    );
 
     // Note tool: click places a note and opens its comment box.
     f.tool('Note');
@@ -2669,6 +2680,14 @@ test('shapes are drawn by dragging, then selected, moved, resized, restyled and 
     f.doc.defaultView!.dispatchEvent(new f.doc.defaultView!.Event('blur'));
     f.pointer(f.doc.body, 'pointerup', 180, 150);
     assert.deepEqual(f.session.snapshot.shapes![0]!.box, [120, 630, 220, 690]);
+    // Escape cancels a drag too.
+    f.pointer(f.doc.querySelector('.pfs-shape-hit')!, 'pointerdown', 170, 140);
+    f.pointer(f.doc.body, 'pointermove', 190, 160);
+    f.doc.body.dispatchEvent(f.key('Escape'));
+    f.pointer(f.doc.body, 'pointerup', 190, 160);
+    assert.deepEqual(f.session.snapshot.shapes![0]!.box, [120, 630, 220, 690]);
+    f.pointer(f.doc.querySelector('.pfs-shape-hit')!, 'pointerdown', 170, 140);
+    f.pointer(f.doc.body, 'pointerup', 170, 140);
     // Resize from the south-east handle.
     const se = f.doc.querySelector('.pfs-shape-handle[data-handle="se"]')!;
     f.pointer(se, 'pointerdown', 220, 170);
@@ -2955,6 +2974,14 @@ test('the right-click menu copies a text box to the clicked spot and Ctrl+D dupl
     const shapes = f.session.snapshot.shapes!;
     assert.equal(shapes.length, 2);
     assert.deepEqual(shapes[1]!.box, [112, 88, 172, 128]);
+    // A cut shape goes to the shared object clipboard and pastes back from the page menu.
+    f.doc.body.dispatchEvent(f.key('x', { ctrlKey: true }));
+    assert.equal(f.session.snapshot.shapes!.length, 1);
+    open(f.doc.querySelector('#page .pdf-form-studio-layer')!, 300, 300);
+    items()
+      .find((item) => item.title === 'Paste')!
+      .click();
+    assert.equal(f.session.snapshot.shapes!.length, 2);
   } finally {
     f.dispose();
   }

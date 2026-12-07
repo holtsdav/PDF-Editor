@@ -147,7 +147,8 @@ function ownKind(dict: PDFDict): MarkKind | undefined {
 
 /**
  * Highlights and sticky notes made by other apps (Acrobat, Okular, PDF++ …). Replies,
- * review states and hidden annotations are left alone and keep their own rendering.
+ * review states and hidden or protected annotations are left alone and keep their own
+ * rendering.
  */
 function foreignKind(dict: PDFDict): MarkKind | undefined {
   if (text(dict, 'NM')?.startsWith(MARK_PREFIX) || dict.has(PDFName.of('PFSKind'))) {
@@ -157,7 +158,8 @@ function foreignKind(dict: PDFDict): MarkKind | undefined {
   if (
     dict.has(PDFName.of('IRT')) ||
     dict.has(PDFName.of('State')) ||
-    (flags instanceof PDFNumber && flags.asNumber() & (1 | 2 | 32))
+    // Invisible, hidden, no-view, read-only, locked and locked-contents annotations.
+    (flags instanceof PDFNumber && flags.asNumber() & (1 | 2 | 32 | 64 | 128 | 512))
   ) {
     return undefined;
   }
@@ -243,7 +245,18 @@ function markOf(item: Located): PdfMark | undefined {
       for (let i = 0; i < points.length; i += 8) {
         const xs = [points[i]!, points[i + 2]!, points[i + 4]!, points[i + 6]!];
         const ys = [points[i + 1]!, points[i + 3]!, points[i + 5]!, points[i + 7]!];
-        quads.push([Math.min(...xs), Math.min(...ys), Math.max(...xs), Math.max(...ys)]);
+        const quad: Rect = [Math.min(...xs), Math.min(...ys), Math.max(...xs), Math.max(...ys)];
+        // Quads over angled text cannot be shown as upright rectangles without
+        // distorting them: leave such annotations untouched in the background.
+        const upright = (value: number, low: number, high: number) =>
+          Math.abs(value - low) < 0.01 || Math.abs(value - high) < 0.01;
+        if (
+          !xs.every((x) => upright(x, quad[0], quad[2])) ||
+          !ys.every((y) => upright(y, quad[1], quad[3]))
+        ) {
+          return undefined;
+        }
+        quads.push(quad);
       }
     } else if (item.foreign) {
       quads.push(rect);
@@ -426,13 +439,13 @@ function updateForeign(pdf: PDFDocument, item: Located, mark: PdfMark, prior: Pd
   dict.set(PDFName.of('C'), context.obj(mark.color));
   const recoloured = mark.color.some((value, i) => Math.abs(value - prior.color[i]!) > 0.0005);
   if (isTextMark(mark.kind)) {
-    dict.set(PDFName.of('QuadPoints'), context.obj(quadPoints(mark.quads)));
-    dict.set(PDFName.of('Rect'), context.obj(mark.rect));
-    if (
-      recoloured ||
-      JSON.stringify(mark.quads) !== JSON.stringify(prior.quads) ||
-      !dict.has(PDFName.of('AP'))
-    ) {
+    const reshaped = JSON.stringify(mark.quads) !== JSON.stringify(prior.quads);
+    // Keep the original points (and their order) unless the highlighted text changed.
+    if (reshaped) {
+      dict.set(PDFName.of('QuadPoints'), context.obj(quadPoints(mark.quads)));
+      dict.set(PDFName.of('Rect'), context.obj(mark.rect));
+    }
+    if (recoloured || reshaped || !dict.has(PDFName.of('AP'))) {
       dict.set(PDFName.of('AP'), context.obj({ N: appearanceStream(pdf, mark) }));
     }
   } else if (recoloured) {

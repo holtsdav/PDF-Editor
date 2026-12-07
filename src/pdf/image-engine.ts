@@ -13,7 +13,11 @@ import {
 import type { PDFDocument, PDFPage, PDFRef } from 'pdf-lib';
 import { decodePDFRawStream } from 'pdf-lib';
 import type { Rect } from './text-engine.ts';
-import { referencedObjects, pruneReplacedObjects } from './object-references.ts';
+import {
+  referencedObjects,
+  pruneReplacedObjects,
+  replaceAnnotations,
+} from './object-references.ts';
 import { pdfDate } from './mark-engine.ts';
 
 /**
@@ -48,9 +52,14 @@ const store = new Map<string, StoredImage>();
  * finished streams are copied into later saves.
  */
 const encoded = new Map<string, Promise<{ pdf: PdfDocument; ref: PDFRef }>>();
+/** Encoded pictures kept between saves; older ones are encoded again when needed. */
+const ENCODED_LIMIT = 8;
 function encodedImage(source: string): Promise<{ pdf: PdfDocument; ref: PDFRef }> {
   let result = encoded.get(source);
-  if (!result) {
+  if (result) {
+    encoded.delete(source);
+    encoded.set(source, result);
+  } else {
     result = (async () => {
       const stored = store.get(source)!;
       const scratch = await PdfDocument.create();
@@ -65,8 +74,23 @@ function encodedImage(source: string): Promise<{ pdf: PdfDocument; ref: PDFRef }
     })();
     result.catch(() => encoded.delete(source));
     encoded.set(source, result);
+    for (const key of encoded.keys()) {
+      if (encoded.size <= ENCODED_LIMIT) {
+        break;
+      }
+      encoded.delete(key);
+    }
   }
   return result;
+}
+
+/**
+ * Forget every picture once no PDF session remains: nothing can save them any more.
+ * A later paste of a forgotten copy fails validation instead of writing a broken PDF.
+ */
+export function releaseImages(): void {
+  store.clear();
+  encoded.clear();
 }
 
 export function imageMime(bytes: Uint8Array): ImageMime | undefined {
@@ -280,9 +304,7 @@ export async function writeImages(
       entry.dict.get(PDFName.of('PFSData')),
     ]),
   );
-  for (const entry of touched) {
-    remove(entry.page, entry.dict);
-  }
+  const written: { page: PDFPage; ref: PDFRef; id: string }[] = [];
   const embedded = new Map<string, { image: PDFRef; data?: PDFRef }>();
   for (const image of changed.values()) {
     if (deleted.has(image.id)) {
@@ -343,8 +365,9 @@ export async function writeImages(
     if (image.rotation) {
       dict.set(PDFName.of('PFSRotation'), PDFNumber.of(image.rotation));
     }
-    page.node.addAnnot(context.register(dict));
+    written.push({ page, ref: context.register(dict), id: image.id });
   }
+  replaceAnnotations(touched, written);
   pruneReplacedObjects(pdf, replaced);
 }
 

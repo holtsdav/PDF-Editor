@@ -7,7 +7,12 @@ import { isRecoveryPath, loadBackups } from './pdf/recovery';
 import { loadToolPreferences } from './pdf/tool-preferences';
 import { PdfSettingsTab } from './ui/plugin-settings';
 import { watchPdfImportCleanup } from './compat/pdf-import';
-import { ANNOTATION_VIEW, AnnotationView, exportMarks } from './ui/annotation-view';
+import {
+  ANNOTATION_VIEW,
+  AnnotationView,
+  exportMarks,
+  releasePageText,
+} from './ui/annotation-view';
 import type { BackupRecord } from './pdf/recovery';
 import fontBytes from '../assets/fonts/NotoSans-Regular.ttf';
 import serifBytes from '../assets/fonts/NotoSerif-Regular.ttf';
@@ -338,5 +343,6 @@ export default class PdfEditor extends Plugin {
     void this.sessions?.flush();
     this.editors.clear();
     this.recentEditors.clear();
+    releasePageText();
   }
 }

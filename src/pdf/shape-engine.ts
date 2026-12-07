@@ -1,8 +1,12 @@
 import { PDFArray, PDFDict, PDFHexString, PDFName, PDFNumber, PDFString } from 'pdf-lib';
-import type { PDFDocument, PDFPage } from 'pdf-lib';
+import type { PDFDocument, PDFPage, PDFRef } from 'pdf-lib';
 import type { Rect } from './text-engine.ts';
 import type { PdfColor } from './text-format.ts';
-import { referencedObjects, pruneReplacedObjects } from './object-references.ts';
+import {
+  referencedObjects,
+  pruneReplacedObjects,
+  replaceAnnotations,
+} from './object-references.ts';
 import { pdfDate } from './mark-engine.ts';
 
 /**
@@ -347,9 +351,7 @@ export function writeShapes(
     pdf,
     touched.map((entry) => entry.dict.get(PDFName.of('AP'))),
   );
-  for (const entry of touched) {
-    remove(entry.page, entry.dict);
-  }
+  const written: { page: PDFPage; ref: PDFRef; id: string }[] = [];
   for (const shape of changed.values()) {
     if (deleted.has(shape.id)) {
       continue;
@@ -407,8 +409,9 @@ export function writeShapes(
         dict.set(PDFName.of('IC'), context.obj(shape.color));
       }
     }
-    page.node.addAnnot(context.register(dict));
+    written.push({ page, ref: context.register(dict), id: shape.id });
   }
+  replaceAnnotations(touched, written);
   pruneReplacedObjects(pdf, replaced);
 }
 

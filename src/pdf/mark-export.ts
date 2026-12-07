@@ -73,6 +73,48 @@ export function textInQuads(items: TextItem[], quads: Rect[]): string {
     );
 }
 
+/**
+ * Text under highlight boxes from laid-out text spans, both in top-down page pixels
+ * ([left, top, right, bottom]). A span that is only partly covered contributes the
+ * proportional part of its characters, like `textInQuads`.
+ */
+export function textInBoxes(spans: { text: string; rect: Rect }[], boxes: Rect[]): string {
+  const lines: string[] = [];
+  for (const [left, top, right, bottom] of boxes) {
+    const pieces: { x: number; end: number; text: string; size: number }[] = [];
+    for (const span of spans) {
+      const [l, t, r, b] = span.rect;
+      const vertical = Math.min(b, bottom) - Math.max(t, top);
+      if (!span.text || r <= l || vertical < 0.5 * Math.min(b - t, bottom - top)) {
+        continue;
+      }
+      const from = Math.max(l, left);
+      const to = Math.min(r, right);
+      if (to - from <= 0.25) {
+        continue;
+      }
+      const characters = [...span.text];
+      const start = Math.max(0, Math.round(((from - l) / (r - l)) * characters.length));
+      const end = Math.min(characters.length, Math.round(((to - l) / (r - l)) * characters.length));
+      if (end > start) {
+        pieces.push({ x: from, end: to, text: characters.slice(start, end).join(''), size: b - t });
+      }
+    }
+    pieces.sort((p, q) => p.x - q.x);
+    let line = '';
+    let previous: (typeof pieces)[number] | undefined;
+    for (const piece of pieces) {
+      if (previous && piece.x - previous.end > 0.2 * piece.size && !/\s$/.test(line)) {
+        line += ' ';
+      }
+      line += piece.text;
+      previous = piece;
+    }
+    lines.push(normalizeSymbols(line).replace(/\s+/g, ' ').trim());
+  }
+  return lines.filter(Boolean).join(' ');
+}
+
 export interface ExportedMark {
   mark: PdfMark;
   text: string;
