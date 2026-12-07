@@ -3324,37 +3324,44 @@ export class TextEditor extends Component {
           continue;
         }
         let comment = '';
+        let quads = rects;
         if (existing.length) {
           const sameColour = existing.every((mark) =>
             mark.color.every((value, i) => Math.abs(value - this.markColor[i]!) < 0.001),
           );
           if (mode === 'color' && !sameColour) {
-            // Selection and highlights cover the same text: re-colour in place, keeping
-            // comments (and for other apps' highlights, author and replies).
-            const covered = existing.flatMap((mark) => mark.quads);
-            if (
-              existing.every((mark) => !subtractQuads(mark.quads, rects).length) &&
-              !subtractQuads(rects, covered).length
-            ) {
-              for (const mark of existing) {
-                session.updateMark(mark.id, { color: this.markColor });
-              }
-              opened = { entry, id: existing[0]!.id };
+            // Highlights the selection covers whole are re-coloured in place, keeping
+            // their comments (and for other apps' highlights, author and replies).
+            const whole = existing.filter((mark) => !subtractQuads(mark.quads, rects).length);
+            for (const mark of whole) {
+              session.updateMark(mark.id, { color: this.markColor });
+            }
+            quads = subtractQuads(
+              rects,
+              whole.flatMap((mark) => mark.quads),
+            );
+            if (!quads.length) {
+              opened = { entry, id: whole[0]?.id ?? existing[0]!.id };
               continue;
             }
-            comment = [
-              ...new Set(existing.map((mark) => mark.comment.trim()).filter(Boolean)),
-            ].join('\n\n');
-          }
-          session.eraseHighlights(entry.page.number, rects);
-          if (mode === 'toggle' || sameColour) {
-            continue;
+            // Partly covered highlights are trimmed in place; the new highlight over the
+            // remaining words carries their comments.
+            const partial = existing.filter((mark) => !whole.includes(mark));
+            comment = [...new Set(partial.map((mark) => mark.comment.trim()).filter(Boolean))].join(
+              '\n\n',
+            );
+            session.eraseHighlights(entry.page.number, quads);
+          } else {
+            session.eraseHighlights(entry.page.number, rects);
+            if (mode === 'toggle' || sameColour) {
+              continue;
+            }
           }
         }
         const mark = session.addMark({
           page: entry.page.number,
           kind: 'highlight',
-          quads: rects,
+          quads,
           color: this.markColor,
           opacity: this.sessions.preferences.highlightOpacity / 100,
           ...(comment ? { comment } : {}),

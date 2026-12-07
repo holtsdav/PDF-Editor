@@ -2345,7 +2345,7 @@ test('selected PDF text is highlighted, commented and saved; notes are placed wi
       f.session.snapshot.marks!.map((mark) => [mark.id, mark.comment, mark.color]),
       [[commented, 'Prüfungsrelevant', [0.45, 0.75, 1]]],
     );
-    // A wider selection re-colours the highlight and marks the extra words too.
+    // A wider selection re-colours the highlight in place and marks the extra words too.
     selection.removeAllRanges();
     selection.addRange(range);
     Object.assign(f.doc.defaultView!.Range.prototype, {
@@ -2358,8 +2358,11 @@ test('selected PDF text is highlighted, commented and saved; notes are placed wi
     f.doc.querySelectorAll<HTMLButtonElement>('.pfs-selection-bar .pfs-mark-swatch')[1]!.click();
     const wider = f.session.snapshot.marks!;
     assert.deepEqual(
-      wider.map((mark) => [mark.quads, mark.comment, mark.color]),
-      [[[[50, 686, 300, 700]], 'Prüfungsrelevant', [0.45, 0.9, 0.45]]],
+      wider.map((mark) => [mark.id === commented, mark.quads, mark.comment, mark.color]),
+      [
+        [true, [[50, 686, 220, 700]], 'Prüfungsrelevant', [0.45, 0.9, 0.45]],
+        [false, [[220, 686, 300, 700]], '', [0.45, 0.9, 0.45]],
+      ],
     );
 
     // Note tool: click places a note and opens its comment box.
@@ -2379,7 +2382,7 @@ test('selected PDF text is highlighted, commented and saved; notes are placed wi
     f.tool('Note');
     f.pointer(layer, 'pointerdown', 300, 300);
     f.doc.querySelector<HTMLButtonElement>('.pfs-mark-popover .pfs-mark-done')!.click();
-    assert.equal(f.session.snapshot.marks!.length, 2);
+    assert.equal(f.session.snapshot.marks!.length, 3);
 
     await f.session.save();
     const saved = await PDFDocument.load(f.bytes());
@@ -2392,6 +2395,7 @@ test('selected PDF text is highlighted, commented and saved; notes are placed wi
         .map((item) => [item.subtype, item.contentsObj?.str]),
       [
         ['Highlight', 'Prüfungsrelevant'],
+        ['Highlight', ''],
         ['Text', 'Frage klären'],
       ],
     );
