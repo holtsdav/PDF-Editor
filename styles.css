@@ -768,12 +768,31 @@
   cursor: var(--pfs-text-cursor);
   transform-origin: 0% 0%;
 }
-.pfs-text-layer > :not(.markedContent),
+.pfs-text-layer > :not(.markedContent):not(.endOfContent),
 .pfs-text-layer .markedContent span:not(.markedContent) {
   z-index: 1;
 }
+.pfs-text-layer span.markedContent {
+  top: 0;
+  height: 0;
+}
 .pfs-text-layer ::selection {
   background: rgb(55 130 235 / 30%);
+}
+.pfs-text-layer br::selection {
+  background: transparent;
+}
+.pfs-text-layer .endOfContent {
+  display: block;
+  position: absolute;
+  inset: 100% 0 0;
+  z-index: 0;
+  cursor: default;
+  user-select: none;
+  -webkit-user-select: none;
+}
+.pfs-text-layer.selecting .endOfContent {
+  top: 0;
 }
 .pfs-text-layer .pfs-search-hit {
   background: rgb(255 214 0 / 40%);
@@ -885,6 +904,10 @@
 }
 .pfs-swatch[aria-pressed='true'] .pfs-swatch-check {
   display: flex;
+}
+.pfs-tool-popover .pfs-swatch[aria-pressed='true'] {
+  outline: 2px solid var(--interactive-accent);
+  outline-offset: 1px;
 }
 .pfs-tool-popover button:focus-visible {
   outline: 2px solid var(--interactive-accent);
@@ -1710,42 +1733,101 @@ button.pfs-mark-note.pfs-mark-ui:hover {
   background: rgb(var(--color-red-rgb) / 0.12);
 }
 
-/* Custom colour: a rainbow swatch that opens the system picker and then shows its colour. */
-input.pfs-custom-color {
-  appearance: none;
+/* Custom colour: clean rainbow wheel; when custom-active, solid colour with rainbow badge. */
+.pfs-custom-color {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
   flex: none;
   width: 18px;
   height: 18px;
-  min-height: 0;
+  margin: 0;
   padding: 0;
-  border: 1px solid rgba(0, 0, 0, 0.3);
   border-radius: 50%;
-  background: conic-gradient(#e53935, #fdd835, #43a047, #1e88e5, #8e24aa, #e53935);
-  box-shadow: none;
   cursor: pointer;
+  box-sizing: border-box;
 }
-input.pfs-custom-color::-webkit-color-swatch-wrapper {
-  padding: 0;
-}
-input.pfs-custom-color::-webkit-color-swatch {
-  border: 0;
-  border-radius: 50%;
-  opacity: 0;
-}
-input.pfs-custom-color.is-custom::-webkit-color-swatch {
-  opacity: 1;
-}
-input.pfs-custom-color.is-custom {
-  outline: 2px solid var(--interactive-accent);
-  outline-offset: 1px;
-}
-.pfs-tool-popover input.pfs-custom-color {
+.pfs-tool-popover .pfs-custom-color {
   width: 24px;
   height: 24px;
 }
-input.pfs-custom-color:disabled {
+.pfs-custom-color-disc {
+  display: block;
+  width: 100%;
+  height: 100%;
+  border-radius: 50%;
+  background: conic-gradient(
+    from 0deg,
+    #ff3b30,
+    #ff9500,
+    #ffcc00,
+    #34c759,
+    #007aff,
+    #af52de,
+    #ff2d55,
+    #ff3b30
+  );
+  box-shadow: inset 0 0 0 1px rgb(128 128 128 / 30%);
+  box-sizing: border-box;
+}
+.pfs-custom-color.is-custom .pfs-custom-color-disc {
+  background: var(--pfs-custom-color);
+  box-shadow: inset 0 0 0 1px rgb(128 128 128 / 35%);
+}
+.pfs-custom-color.is-custom {
+  outline: 2px solid var(--interactive-accent);
+  outline-offset: 1px;
+}
+.pfs-custom-color-badge {
+  display: none;
+  position: absolute;
+  right: -2px;
+  bottom: -2px;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: conic-gradient(
+    from 0deg,
+    #ff3b30,
+    #ff9500,
+    #ffcc00,
+    #34c759,
+    #007aff,
+    #af52de,
+    #ff2d55,
+    #ff3b30
+  );
+  border: 1.5px solid var(--background-primary);
+  box-sizing: border-box;
+  pointer-events: none;
+}
+.pfs-tool-popover .pfs-custom-color-badge {
+  width: 10px;
+  height: 10px;
+}
+.pfs-custom-color.is-custom .pfs-custom-color-badge {
+  display: block;
+}
+.pfs-custom-color-input {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  opacity: 0;
+  cursor: pointer;
+}
+.pfs-custom-color:has(.pfs-custom-color-input:focus-visible) {
+  outline: 2px solid var(--interactive-accent);
+  outline-offset: 2px;
+}
+.pfs-custom-color.is-disabled {
   opacity: 0.4;
   cursor: default;
+  pointer-events: none;
 }
 .pfs-hidden-color-picker {
   position: fixed;
@@ -1756,27 +1838,124 @@ input.pfs-custom-color:disabled {
   opacity: 0;
   pointer-events: none;
 }
-/* Custom size: a row under the preset sizes. */
+/* Custom size: slider and double-click-editable numeric label under preset sizes. */
 .pfs-custom-size {
   grid-column: 1 / -1;
   display: flex;
   align-items: center;
-  gap: 6px;
+  gap: 8px;
+  margin-top: 2px;
 }
-.pfs-custom-size input {
-  width: 72px;
+.pfs-custom-size.is-disabled {
+  opacity: 0.45;
+  pointer-events: none;
+}
+.pfs-tool-popover input.pfs-size-slider {
+  flex: 1 1 auto;
+  min-width: 0;
+  height: 20px;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  box-shadow: none;
+  appearance: none;
+  -webkit-appearance: none;
+  cursor: pointer;
+}
+.pfs-tool-popover input.pfs-size-slider::-webkit-slider-runnable-track {
+  height: 4px;
+  border-radius: 2px;
+  background: linear-gradient(
+    to right,
+    var(--interactive-accent) 0%,
+    var(--interactive-accent) var(--pfs-slider-pct, 0%),
+    var(--background-modifier-border-hover) var(--pfs-slider-pct, 0%),
+    var(--background-modifier-border-hover) 100%
+  );
+}
+.pfs-tool-popover input.pfs-size-slider::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  position: relative;
+  top: 0;
+  width: 14px;
+  height: 14px;
+  margin-top: -5px;
+  box-sizing: border-box;
+  border-radius: 50%;
+  border: 2px solid var(--interactive-accent);
+  background: var(--background-primary);
+  box-shadow: 0 1px 3px rgb(0 0 0 / 25%);
+  cursor: pointer;
+}
+.pfs-tool-popover input.pfs-size-slider:active::-webkit-slider-thumb {
+  top: 0;
+  width: 14px;
+  height: 14px;
+}
+.pfs-tool-popover input.pfs-size-slider:focus-visible {
+  outline: 2px solid var(--interactive-accent);
+  outline-offset: 2px;
+  border-radius: var(--radius-s);
+}
+.pfs-size-value-wrap {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  min-width: 64px;
   height: 28px;
   padding: 0 6px;
+  gap: 3px;
+  border: 1px solid var(--background-modifier-border);
+  border-radius: var(--radius-s);
+  background: var(--background-secondary);
   font-size: var(--font-ui-small);
   font-variant-numeric: tabular-nums;
+  color: var(--text-normal);
+  cursor: text;
+  box-sizing: border-box;
 }
-.pfs-custom-size.is-custom input {
+.pfs-size-value-wrap:hover {
+  background: var(--background-modifier-hover);
+}
+.pfs-custom-size.is-custom .pfs-size-value-wrap,
+.pfs-size-value-wrap.is-editing {
   border-color: var(--interactive-accent);
 }
-.pfs-custom-size.is-invalid input {
-  border-color: var(--text-error);
+.pfs-size-value {
+  flex: 1 1 auto;
+  text-align: right;
+  user-select: none;
+  -webkit-user-select: none;
+}
+.pfs-size-value[hidden] {
+  display: none;
+}
+.pfs-tool-popover input.pfs-size-edit {
+  flex: 1 1 0;
+  width: 36px;
+  min-width: 0;
+  height: 24px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  box-shadow: none;
+  text-align: right;
+  font-size: var(--font-ui-small);
+  font-variant-numeric: tabular-nums;
+  color: var(--text-normal);
+}
+.pfs-tool-popover input.pfs-size-edit:focus {
+  outline: none;
+  box-shadow: none;
+}
+.pfs-tool-popover input.pfs-size-edit[hidden] {
+  display: none;
 }
 .pfs-custom-size-unit {
+  flex: 0 0 auto;
   color: var(--text-muted);
   font-size: var(--font-ui-smaller);
 }

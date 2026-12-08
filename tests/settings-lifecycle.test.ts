@@ -7,7 +7,13 @@ import type { PdfSettingsTab as SettingsTab } from '../src/ui/plugin-settings.ts
 import type { App, Plugin } from 'obsidian';
 import type { VaultSessions } from '../src/pdf/vault-sessions.ts';
 import { loadSavedPreferences, loadToolPreferences } from '../src/pdf/tool-preferences.ts';
-import { TEXT_SIZE_RANGE, parseSize } from '../src/ui/custom-sizes.ts';
+import {
+  LINE_WIDTH_RANGE,
+  TEXT_SIZE_RANGE,
+  parseSize,
+  sizeToSlider,
+  sliderToSize,
+} from '../src/ui/custom-sizes.ts';
 import { installObsidianDom } from './fixtures/obsidian-dom.ts';
 
 const built = await build({
@@ -421,4 +427,15 @@ test('PDFs keep the native viewer by default and the editor default persists whe
     ['7,5', '.5', '0.25', '12pt', '201'].map((value) => parseSize(value, TEXT_SIZE_RANGE)),
     [7.5, undefined, undefined, undefined, undefined],
   );
+  // Logarithmic slider mapping preserves range endpoints and small-value precision.
+  for (const [range, samples] of [
+    [TEXT_SIZE_RANGE, [1, 14, 48, 200]],
+    [LINE_WIDTH_RANGE, [0.5, 2, 14, 50]],
+  ] as const) {
+    assert.equal(sliderToSize(0, range), range.min);
+    assert.equal(sliderToSize(1000, range), range.max);
+    for (const sample of samples) {
+      assert.equal(sliderToSize(sizeToSlider(sample, range), range), sample);
+    }
+  }
 });

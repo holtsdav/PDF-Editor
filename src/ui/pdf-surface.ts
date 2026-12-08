@@ -115,6 +115,10 @@ export class PdfSurface extends Component {
   /** The last pointer press was inside this viewer (keyboard page navigation target). */
   private pointerInside = false;
   private floatingExitTimer?: number;
+  /** PDF.js endOfContent sentinels per rendered text layer: keeps drag-selection from jumping in whitespace. */
+  private textLayerEnds = new Map<HTMLElement, HTMLElement>();
+  private selectingPointerDown = false;
+  private prevSelectionRange?: Range;
 
   constructor(
     app: App,
@@ -306,8 +310,25 @@ export class PdfSurface extends Component {
     native.element.classList.add('pfs-integrated');
     this.registerDomEvent(this.scroller, 'scroll', () => this.requestVisible(), { passive: true });
     this.registerDomEvent(doc, 'selectionchange', () => {
+      this.syncTextLayerSelection();
       if (this.retainedSelection || this.selectedTextRange()) {
         this.requestVisible();
+      }
+    });
+    this.registerDomEvent(doc, 'pointerdown', () => {
+      this.selectingPointerDown = true;
+    });
+    this.registerDomEvent(doc, 'pointerup', () => {
+      this.selectingPointerDown = false;
+      this.resetAllTextSelections();
+    });
+    this.registerDomEvent(doc.defaultView!, 'blur', () => {
+      this.selectingPointerDown = false;
+      this.resetAllTextSelections();
+    });
+    this.registerDomEvent(doc, 'keyup', () => {
+      if (!this.selectingPointerDown) {
+        this.resetAllTextSelections();
       }
     });
     this.registerDomEvent(
@@ -553,6 +574,11 @@ export class PdfSurface extends Component {
           attr: { 'aria-hidden': 'true' },
         });
         const text = div.createDiv({ cls: 'textLayer pfs-text-layer' });
+        text.addEventListener('mousedown', (event) => {
+          if (!event.defaultPrevented && this.textLayerEnds.has(text)) {
+            text.classList.add('selecting');
+          }
+        });
         const links = div.createDiv({ cls: 'pfs-links' });
         const viewport = page.getViewport({ scale: 1 });
         const entry: PageEntry = {
@@ -1014,6 +1040,110 @@ export class PdfSurface extends Component {
     }
     return undefined;
   }
+  /** Reset one text layer's endOfContent sentinel to its resting position at the end of the layer. */
+  private resetTextSelection(textLayer: HTMLElement, end: HTMLElement): void {
+    if (end.parentNode !== textLayer || textLayer.lastChild !== end) {
+      textLayer.append(end);
+    }
+    end.style.removeProperty('width');
+    end.style.removeProperty('height');
+    textLayer.classList.remove('selecting');
+  }
+  /** Reset all rendered text layers' endOfContent sentinels when a drag selection ends. */
+  private resetAllTextSelections(): void {
+    if (!this.textLayerEnds) {
+      return;
+    }
+    for (const [textLayer, end] of this.textLayerEnds) {
+      this.resetTextSelection(textLayer, end);
+    }
+    this.prevSelectionRange = undefined;
+  }
+  /**
+   * Mirror PDF.js TextLayerBuilder's Chromium selection stabilizer: keep `.endOfContent`
+   * adjacent to the moving selection boundary so dragging over empty space between
+   * absolutely positioned text spans does not snap the selection to the end of the page.
+   */
+  private syncTextLayerSelection(): void {
+    if (!this.textLayerEnds?.size) {
+      return;
+    }
+    const doc = this.root.ownerDocument;
+    const win = doc.defaultView;
+    const selection = doc.getSelection();
+    if (!win || !selection || selection.rangeCount === 0) {
+      this.resetAllTextSelections();
+      return;
+    }
+    const activeLayers = new Set<HTMLElement>();
+    for (let i = 0; i < selection.rangeCount; i++) {
+      const range = selection.getRangeAt(i);
+      for (const textLayer of this.textLayerEnds.keys()) {
+        if (!activeLayers.has(textLayer) && range.intersectsNode(textLayer)) {
+          activeLayers.add(textLayer);
+        }
+      }
+    }
+    for (const [textLayer, end] of this.textLayerEnds) {
+      if (activeLayers.has(textLayer)) {
+        textLayer.classList.add('selecting');
+      } else {
+        this.resetTextSelection(textLayer, end);
+      }
+    }
+    if (!activeLayers.size) {
+      this.prevSelectionRange = undefined;
+      return;
+    }
+    const range = selection.getRangeAt(0);
+    let modifyStart = false;
+    if (this.prevSelectionRange && win.Range) {
+      try {
+        modifyStart =
+          range.compareBoundaryPoints(win.Range.END_TO_END, this.prevSelectionRange) === 0 ||
+          range.compareBoundaryPoints(win.Range.START_TO_END, this.prevSelectionRange) === 0;
+      } catch {
+        modifyStart = false;
+      }
+    }
+    let anchor: Node | null = modifyStart ? range.startContainer : range.endContainer;
+    if (anchor?.nodeType === 3) {
+      anchor = anchor.parentNode;
+    }
+    const parentTextLayer =
+      anchor instanceof win.Element
+        ? anchor.closest<HTMLElement>('.pfs-text-layer')
+        : anchor?.parentElement?.closest<HTMLElement>('.pfs-text-layer');
+    const endDiv = parentTextLayer ? this.textLayerEnds.get(parentTextLayer) : undefined;
+    if (!parentTextLayer || !endDiv) {
+      this.prevSelectionRange = range.cloneRange();
+      return;
+    }
+    if (!modifyStart && range.endOffset === 0) {
+      let node: Node | null = anchor;
+      do {
+        while (node && node !== parentTextLayer && !node.previousSibling) {
+          node = node.parentNode;
+        }
+        node = node && node !== parentTextLayer ? node.previousSibling : null;
+      } while (node && !node.childNodes.length);
+      if (node && parentTextLayer.contains(node)) {
+        anchor = node;
+      }
+    }
+    if (
+      anchor &&
+      anchor !== parentTextLayer &&
+      anchor !== endDiv &&
+      anchor.parentElement &&
+      parentTextLayer.contains(anchor.parentElement)
+    ) {
+      endDiv.style.width = parentTextLayer.style.width || `${parentTextLayer.clientWidth}px`;
+      endDiv.style.height = parentTextLayer.style.height || `${parentTextLayer.clientHeight}px`;
+      anchor.parentElement.insertBefore(endDiv, modifyStart ? anchor : anchor.nextSibling);
+    }
+    this.prevSelectionRange = range.cloneRange();
+  }
   /** Locate only page shells intersecting the viewport and its fixed prefetch margin. */
   private viewportEntries(): PageEntry[] {
     if (!this.scroller.clientWidth || !this.scroller.clientHeight) {
@@ -1102,6 +1232,8 @@ export class PdfSurface extends Component {
     entry.textTask = undefined;
     entry.canvas.width = entry.canvas.height = 0;
     entry.painted = -1;
+    this.textLayerEnds?.delete(entry.text);
+    entry.text.classList.remove('selecting');
     entry.text.replaceChildren();
     entry.links.replaceChildren();
     this.paintedEntries.delete(entry);
@@ -1168,6 +1300,8 @@ export class PdfSurface extends Component {
       this.paintedEntries.add(entry);
       entry.textReady = undefined;
       entry.textWords = undefined;
+      this.textLayerEnds?.delete(entry.text);
+      entry.text.classList.remove('selecting');
       entry.text.replaceChildren();
       entry.textTask = new this.library!.TextLayer({
         container: entry.text,
@@ -1182,6 +1316,9 @@ export class PdfSurface extends Component {
       ) {
         return;
       }
+      const endOfContent = doc.win.createDiv({ cls: 'endOfContent' });
+      entry.text.append(endOfContent);
+      (this.textLayerEnds ??= new Map()).set(entry.text, endOfContent);
       entry.textReady = version;
       this.highlight(entry);
       entry.links.replaceChildren();
@@ -1667,6 +1804,8 @@ export class PdfSurface extends Component {
     }
     this.loadingTasks.clear();
     this.paintedEntries.clear();
+    this.textLayerEnds?.clear();
+    this.prevSelectionRange = undefined;
     this.activeRender = undefined;
     this.pendingRenders.clear();
     this.root.remove();

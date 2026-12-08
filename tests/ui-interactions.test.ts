@@ -468,6 +468,47 @@ test('unfocused spacing values scrub with captured pointers, retain the PDF care
         (await readTextPdf(f.bytes())).fields.find((item) => item.name === field.name)![property],
         expected,
       );
+      if (label.startsWith('Letter')) {
+        // Text size slider previews live, commits once on release, and double-click edits directly.
+        const currentSize = () =>
+          f.session.snapshot.fields.find((item) => item.name === field.name)!.fontSize;
+        const slider = f.doc.querySelector<HTMLInputElement>(
+          '.pfs-tool-popover input[aria-label="Custom text size"]',
+        )!;
+        const wrap = f.doc.querySelector<HTMLElement>('.pfs-text-sizes .pfs-size-value-wrap')!;
+        const valueText = () => f.doc.querySelector('.pfs-text-sizes .pfs-size-value')!.textContent;
+        assert.equal(valueText(), '14');
+        slider.value = '700';
+        slider.dispatchEvent(new f.doc.defaultView!.Event('input'));
+        assert.equal(currentSize(), 14, 'live slider preview does not commit mid-drag');
+        assert.notEqual(valueText(), '14');
+        slider.value = '600';
+        slider.dispatchEvent(new f.doc.defaultView!.Event('input'));
+        slider.dispatchEvent(new f.doc.defaultView!.Event('change'));
+        assert.equal(currentSize(), Number(valueText()));
+        f.session.undoStroke();
+        assert.equal(currentSize(), 14, 'one undo reverts the entire slider drag');
+        assert.equal(valueText(), '14', 'undo syncs the slider label');
+        // Double-click numeric edit: Escape cancels, invalid reverts, Enter commits, preset syncs slider.
+        wrap.dispatchEvent(new f.doc.defaultView!.MouseEvent('dblclick', { bubbles: true }));
+        const edit = wrap.querySelector<HTMLInputElement>('.pfs-size-edit')!;
+        assert.equal(edit.hidden, false);
+        edit.value = '30';
+        edit.dispatchEvent(f.key('Escape'));
+        assert.equal(edit.hidden, true);
+        assert.equal(valueText(), '14');
+        wrap.dispatchEvent(new f.doc.defaultView!.MouseEvent('dblclick', { bubbles: true }));
+        edit.value = '999';
+        edit.dispatchEvent(f.key('Enter'));
+        assert.equal(valueText(), '14', 'out-of-range reverts');
+        wrap.dispatchEvent(new f.doc.defaultView!.MouseEvent('dblclick', { bubbles: true }));
+        edit.value = '21.5';
+        edit.dispatchEvent(f.key('Enter'));
+        assert.equal(valueText(), '21.5');
+        assert.equal(currentSize(), 21.5);
+        f.doc.querySelector<HTMLButtonElement>('[aria-label="14 point text"]')!.click();
+        assert.equal(valueText(), '14');
+      }
     } finally {
       f.dispose();
     }
@@ -2100,20 +2141,25 @@ test('snapped marker preview and saved PDF use the selected thickness as a minim
       f.tool('Highlighter');
       f.doc.querySelector<HTMLButtonElement>('.pfs-properties-button')!.click();
       if (width === 8) {
-        // A custom thickness applies again after a preset was chosen in between.
-        const custom = f.doc.querySelector<HTMLInputElement>(
-          '.pfs-tool-popover input[aria-label="Custom thickness"]',
-        )!;
+        // Thickness slider and double-click editor sync with presets and re-apply custom sizes.
+        const wrap = f.doc.querySelector<HTMLElement>('.pfs-widths .pfs-size-value-wrap')!;
+        const valueLabel = () => f.doc.querySelector('.pfs-widths .pfs-size-value')!.textContent;
         const value = () =>
           f.doc.querySelector('.pfs-properties-button .pfs-tool-value')!.textContent;
-        const type = (text: string) => {
-          custom.value = text;
-          custom.dispatchEvent(new f.doc.defaultView!.Event('change'));
+        const type = (text: string, key = 'Enter') => {
+          wrap.dispatchEvent(new f.doc.defaultView!.MouseEvent('dblclick', { bubbles: true }));
+          const edit = wrap.querySelector<HTMLInputElement>('.pfs-size-edit')!;
+          edit.value = text;
+          edit.dispatchEvent(f.key(key));
         };
         type('37');
         assert.equal(value(), '37 pt');
+        assert.equal(valueLabel(), '37');
         f.doc.querySelector<HTMLButtonElement>('[aria-label="14 point line"]')!.click();
         assert.equal(value(), '14 pt');
+        assert.equal(valueLabel(), '14');
+        type('25', 'Escape');
+        assert.equal(value(), '14 pt', 'Escape cancels direct edit');
         type('37');
         assert.equal(value(), '37 pt');
       }
@@ -2355,9 +2401,40 @@ test('selected PDF text is highlighted, commented and saved; notes are placed wi
     assert.ok(bar, 'highlight bar appears next to the selection');
     const swatches = [...bar.querySelectorAll<HTMLButtonElement>('.pfs-mark-swatch')];
     assert.equal(swatches.length, 4);
+    assert.equal(
+      bar.querySelectorAll('.pfs-mark-swatch.is-active, .pfs-custom-color.is-custom').length,
+      0,
+      'unhighlighted selection marks no colour as active',
+    );
     swatches[1]!.click(); // green
     // The text stays selected (with its bar) so another markup can follow.
-    assert.ok(f.doc.querySelector('.pfs-selection-bar'));
+    const activeBar = f.doc.querySelector<HTMLElement>('.pfs-selection-bar')!;
+    assert.ok(activeBar);
+    assert.deepEqual(
+      [...activeBar.querySelectorAll<HTMLButtonElement>('.pfs-mark-swatch')].map((s) =>
+        s.classList.contains('is-active'),
+      ),
+      [false, true, false, false],
+      'only the highlighted text colour is marked active',
+    );
+    assert.equal(
+      activeBar.querySelector('.pfs-custom-color')!.classList.contains('is-custom'),
+      false,
+    );
+    // Custom highlight colour marks the custom swatch active, and unhighlighted text clears it.
+    const customMark = activeBar.querySelector<HTMLInputElement>(
+      '.pfs-custom-color input[type="color"]',
+    )!;
+    customMark.value = '#336699';
+    customMark.dispatchEvent(new f.doc.defaultView!.Event('change'));
+    const customBar = f.doc.querySelector<HTMLElement>('.pfs-selection-bar')!;
+    assert.equal(customBar.querySelectorAll('.pfs-mark-swatch.is-active').length, 0);
+    assert.equal(
+      customBar.querySelector('.pfs-custom-color')!.classList.contains('is-custom'),
+      true,
+    );
+    // Switch back to green for the rest of the scenario.
+    customBar.querySelectorAll<HTMLButtonElement>('.pfs-mark-swatch')[1]!.click();
     assert.equal(selection.rangeCount, 1);
     selection.removeAllRanges();
     const marks = f.session.snapshot.marks!;
@@ -2731,7 +2808,7 @@ test('shapes are drawn by dragging, then selected, moved, resized, restyled and 
   const f = await fixture();
   try {
     const layer = f.doc.querySelector<HTMLElement>('.pdf-form-studio-layer')!;
-    // Choose "Ellipse, filled, blue, 4 pt" in the shape menu.
+    // Changing only colour (or style/thickness) and clicking outside keeps the shape tool active.
     f.tool('Shape options');
     const pick = (label: string) => {
       const element = f.doc.querySelector<HTMLButtonElement>(
@@ -2741,6 +2818,16 @@ test('shapes are drawn by dragging, then selected, moved, resized, restyled and 
       f.pointer(element, 'pointerdown');
       element.click();
     };
+    pick('Red');
+    f.pointer(layer, 'pointerdown', 120, 120);
+    f.pointer(layer, 'pointermove', 160, 160);
+    f.pointer(layer, 'pointerup', 160, 160);
+    assert.equal(f.doc.querySelector('.pfs-shape-menu'), null, 'menu closes on outside page click');
+    assert.equal(layer.dataset.tool, 'shape', 'shape tool stays active after changing options');
+    assert.equal(f.session.snapshot.shapes?.length ?? 0, 0, 'dismissing click does not draw');
+
+    // Choose "Ellipse, filled, blue, 4 pt" in the shape menu.
+    f.tool('Shape options');
     pick('Ellipse');
     pick('Filled');
     pick('Blue');
@@ -2808,19 +2895,40 @@ test('shapes are drawn by dragging, then selected, moved, resized, restyled and 
     pick('Red');
     assert.equal(f.session.snapshot.shapes![0]!.fill, undefined);
     assert.deepEqual(f.session.snapshot.shapes![0]!.color, [0.85, 0.15, 0.15]);
-    // Any colour from the picker and any thickness in range.
-    const custom = f.doc.querySelector<HTMLInputElement>('.pfs-shape-menu input.pfs-custom-color')!;
+    // Any colour from the picker and any thickness in range (slider + double-click edit).
+    const customWrap = f.doc.querySelector<HTMLElement>('.pfs-shape-menu .pfs-custom-color')!;
+    const custom = customWrap.querySelector<HTMLInputElement>('input[type="color"]')!;
     custom.value = '#336699';
     custom.dispatchEvent(new f.doc.defaultView!.Event('change'));
     assert.deepEqual(f.session.snapshot.shapes![0]!.color, [0.2, 0.4, 0.6]);
-    const thickness = f.doc.querySelector<HTMLInputElement>(
+    assert.equal(customWrap.classList.contains('is-custom'), true);
+    const widthSlider = f.doc.querySelector<HTMLInputElement>(
       '.pfs-shape-menu input[aria-label="Custom thickness"]',
     )!;
-    thickness.value = '60';
-    thickness.dispatchEvent(new f.doc.defaultView!.Event('change'));
+    widthSlider.value = '800';
+    widthSlider.dispatchEvent(new f.doc.defaultView!.Event('input'));
+    assert.equal(
+      f.session.snapshot.shapes![0]!.width,
+      4,
+      'slider drag previews without committing',
+    );
+    widthSlider.dispatchEvent(new f.doc.defaultView!.Event('change'));
+    const slidWidth = f.session.snapshot.shapes![0]!.width;
+    assert.ok(slidWidth > 4);
+    f.session.undoStroke();
+    assert.equal(f.session.snapshot.shapes![0]!.width, 4, 'slider drag commits one undoable edit');
+    const thicknessWrap = f.doc.querySelector<HTMLElement>(
+      '.pfs-shape-menu .pfs-widths .pfs-size-value-wrap',
+    )!;
+    const editThickness = (text: string) => {
+      thicknessWrap.dispatchEvent(new f.doc.defaultView!.MouseEvent('dblclick', { bubbles: true }));
+      const edit = thicknessWrap.querySelector<HTMLInputElement>('.pfs-size-edit')!;
+      edit.value = text;
+      edit.dispatchEvent(f.key('Enter'));
+    };
+    editThickness('60');
     assert.equal(f.session.snapshot.shapes![0]!.width, 4, 'out of range is rejected');
-    thickness.value = '7,5';
-    thickness.dispatchEvent(new f.doc.defaultView!.Event('change'));
+    editThickness('7,5');
     assert.equal(f.session.snapshot.shapes![0]!.width, 7.5);
     pick('4 pt line');
     pick('Red');

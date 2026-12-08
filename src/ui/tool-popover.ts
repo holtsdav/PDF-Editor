@@ -7,6 +7,7 @@ import {
   customColorSwatch,
   customSizeInput,
 } from './custom-controls';
+import type { CustomColorControl } from './custom-controls';
 
 export const colors = [
   ['Black', '#161616'],
@@ -41,6 +42,12 @@ interface Options {
     alignment: 'left' | 'center' | 'right';
     align(value: 'left' | 'center' | 'right'): void;
     spacing: SpacingOptions;
+    sizePreview?: {
+      read?(): number;
+      begin(): boolean;
+      preview(size: number): void;
+      finish(cancel: boolean, size: number): void;
+    };
     change(font: FontFamily, size: number): void;
   };
   toggles?: { label: string; description: string; value: boolean; change(value: boolean): void }[];
@@ -60,18 +67,24 @@ export function parseSpacing(value: string): number | undefined {
 export class ToolPopover extends Component {
   readonly element: HTMLElement;
   private abortScrub?: () => void;
+  private abortSize?: () => boolean;
   private syncSpacing?: () => void;
+  private syncSize?: () => void;
   /** Read the captured field's current history state without replacing a draft value or drag preview. */
   refreshSpacing(): void {
     this.syncSpacing?.();
+    this.syncSize?.();
   }
   /** Cancel the current preview and report whether an active pointer interaction was released. */
   cancelScrub(): boolean {
-    if (!this.abortScrub) {
-      return false;
+    if (this.abortScrub) {
+      this.abortScrub();
+      return true;
     }
-    this.abortScrub();
-    return true;
+    if (this.abortSize?.()) {
+      return true;
+    }
+    return false;
   }
   /** Mount controls in the anchor's window and register their listeners and portal for lifecycle disposal. */
   constructor(anchor: HTMLElement, options: Options) {
@@ -107,16 +120,13 @@ export class ToolPopover extends Component {
       cls: 'pfs-color-grid',
       attr: { role: 'group', 'aria-label': 'Color' },
     });
-    let customColor: HTMLInputElement | undefined;
+    let customColor: CustomColorControl | undefined;
     const updateColors = () => {
-      let preset = false;
-      for (const button of palette.querySelectorAll('button')) {
+      for (const button of palette.querySelectorAll<HTMLButtonElement>('button[data-color]')) {
         const pressed = button.dataset.color === cssColor(color);
-        preset ||= pressed;
         button.setAttribute('aria-pressed', String(pressed));
       }
-      customColor?.classList.toggle('is-custom', !preset);
-      customColor?.setAttribute('aria-pressed', String(!preset));
+      customColor?.setColor(color);
     };
     for (const [name, hex] of colors) {
       const b = palette.createEl('button', { cls: 'pfs-swatch', attr: { 'aria-label': name } });
@@ -137,6 +147,7 @@ export class ToolPopover extends Component {
       palette: colors.map(([, hex]) => hex),
       preview: (value) => {
         color = value;
+        updateColors();
         updatePreview();
       },
       pick: (value) => {
@@ -146,7 +157,7 @@ export class ToolPopover extends Component {
         updatePreview();
       },
     });
-    customColor.disabled = !!options.text?.disabled;
+    customColor.setDisabled(!!options.text?.disabled);
     updateColors();
     updatePreview();
     if (options.widths) {
@@ -155,40 +166,52 @@ export class ToolPopover extends Component {
         cls: 'pfs-widths',
         attr: { role: 'group', 'aria-label': 'Line thickness' },
       });
+      const updateWidths = () => {
+        for (const item of widths.querySelectorAll<HTMLButtonElement>('button')) {
+          item.setAttribute('aria-pressed', String(Number(item.dataset.width) === width));
+        }
+      };
+      const widthButtons: HTMLButtonElement[] = [];
       for (const value of options.widths.values) {
         const b = widths.createEl('button', {
           cls: 'pfs-width-option',
           attr: { 'aria-label': `${value} point line`, 'aria-pressed': String(value === width) },
         });
+        b.dataset.width = String(value);
         const track = b.createSpan({ cls: 'pfs-width-track' });
         const stroke = track.createSpan();
         stroke.style.height = `${Math.min(18, value)}px`;
         b.createSpan({ text: `${value} pt` });
-        this.registerDomEvent(b, 'click', () => {
-          width = value;
-          options.widths!.change(value);
-          for (const item of widths.querySelectorAll('button')) {
-            item.setAttribute('aria-pressed', String(item === b));
-          }
-          widths.querySelector('.pfs-custom-size')?.classList.remove('is-custom');
-          updatePreview();
-        });
+        widthButtons.push(b);
       }
       const presets = options.widths.values;
-      customSizeInput(widths, {
+      const widthControl = customSizeInput(widths, {
         value: width,
         presets,
         range: LINE_WIDTH_RANGE,
         label: 'Custom thickness',
+        preview: (value) => {
+          width = value;
+          updateWidths();
+          updatePreview();
+        },
         change: (value) => {
           width = value;
           options.widths!.change(value);
-          for (const item of widths.querySelectorAll('button')) {
-            item.setAttribute('aria-pressed', 'false');
-          }
+          updateWidths();
           updatePreview();
         },
       });
+      for (const b of widthButtons) {
+        const value = Number(b.dataset.width);
+        this.registerDomEvent(b, 'click', () => {
+          width = value;
+          options.widths!.change(value);
+          widthControl.setValue(value);
+          updateWidths();
+          updatePreview();
+        });
+      }
     }
     if (options.text) {
       const text = options.text;
@@ -224,35 +247,79 @@ export class ToolPopover extends Component {
         attr: { role: 'group', 'aria-label': 'Text size' },
       });
       const textSizes = [10, 12, 14, 16, 18, 24, 32, 48];
+      const updateSizes = () => {
+        for (const item of sizes.querySelectorAll<HTMLButtonElement>('button')) {
+          item.setAttribute('aria-pressed', String(Number(item.dataset.size) === size));
+        }
+      };
+      const sizeButtons: HTMLButtonElement[] = [];
       for (const value of textSizes) {
         const b = sizes.createEl('button', {
           text: String(value),
           attr: { 'aria-label': `${value} point text`, 'aria-pressed': String(size === value) },
         });
+        b.dataset.size = String(value);
         b.disabled = !!text.disabled;
-        this.registerDomEvent(b, 'click', () => {
-          size = value;
-          text.change(font, size);
-          for (const item of sizes.querySelectorAll('button')) {
-            item.setAttribute('aria-pressed', String(item === b));
-          }
-          sizes.querySelector('.pfs-custom-size')?.classList.remove('is-custom');
-        });
+        sizeButtons.push(b);
       }
-      customSizeInput(sizes, {
+      let draggingSize = false;
+      const sizeControl = customSizeInput(sizes, {
         value: size,
         presets: textSizes,
         range: TEXT_SIZE_RANGE,
         label: 'Custom text size',
         disabled: !!text.disabled,
+        begin: text.sizePreview
+          ? () => {
+              const ok = text.sizePreview!.begin();
+              draggingSize = ok;
+              return ok;
+            }
+          : undefined,
+        preview: (value) => {
+          size = value;
+          updateSizes();
+          text.sizePreview?.preview(value);
+        },
+        finish: text.sizePreview
+          ? (cancel, value) => {
+              draggingSize = false;
+              size = value;
+              updateSizes();
+              text.sizePreview!.finish(cancel, value);
+            }
+          : undefined,
         change: (value) => {
           size = value;
           text.change(font, size);
-          for (const item of sizes.querySelectorAll('button')) {
-            item.setAttribute('aria-pressed', 'false');
-          }
+          updateSizes();
         },
       });
+      this.syncSize = () => {
+        if (draggingSize || !text.sizePreview?.read) {
+          return;
+        }
+        const latest = text.sizePreview.read();
+        if (latest !== size && !sizeControl.element.contains(doc.activeElement)) {
+          size = latest;
+          sizeControl.setValue(size);
+          updateSizes();
+        }
+      };
+      this.abortSize = () => sizeControl.cancel();
+      this.register(() => {
+        sizeControl.cancel();
+      });
+      for (const b of sizeButtons) {
+        const value = Number(b.dataset.size);
+        this.registerDomEvent(b, 'click', () => {
+          sizeControl.cancel();
+          size = value;
+          text.change(font, size);
+          sizeControl.setValue(value);
+          updateSizes();
+        });
+      }
       el.createDiv({ cls: 'pfs-property-label', text: 'Alignment' });
       const alignment = el.createDiv({
         cls: 'pfs-alignment',

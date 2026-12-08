@@ -14,10 +14,17 @@ export interface ShapeStyle {
   color: PdfColor;
   width: number;
 }
+export interface ShapePreview {
+  id: string;
+  width?: number;
+  color?: PdfColor;
+  fill?: PdfColor | null;
+}
 export interface ShapeOptions {
   tool(): EditorTool;
   style(): ShapeStyle;
   selected(): string | undefined;
+  preview?(): ShapePreview | undefined;
   select(id: string | undefined): void;
   /** A new shape was drawn. */
   drawn(id: string): void;
@@ -398,11 +405,13 @@ export class ShapeLayer {
     );
     const { viewport } = this.page;
     const selected = this.options.selected();
+    const shapePreview = this.options.preview?.();
     const gesture = this.gesture;
     const moving = gesture && gesture.type !== 'draw' ? gesture.id : undefined;
     const signature = JSON.stringify([
       shapes,
       selected,
+      shapePreview,
       moving,
       this.options.tool(),
       viewport.width,
@@ -431,11 +440,24 @@ export class ShapeLayer {
         if (shape.id === moving) {
           continue;
         }
-        const group = this.draw(shape);
+        const painted =
+          shapePreview && shape.id === shapePreview.id
+            ? {
+                ...shape,
+                ...(shapePreview.width !== undefined ? { width: shapePreview.width } : {}),
+                ...(shapePreview.color !== undefined ? { color: shapePreview.color } : {}),
+                ...(shapePreview.fill === null
+                  ? { fill: undefined }
+                  : shapePreview.fill !== undefined
+                    ? { fill: shapePreview.fill }
+                    : {}),
+              }
+            : shape;
+        const group = this.draw(painted);
         group.dataset.shapeId = shape.id;
         fragment.append(group);
         if (shape.id === selected) {
-          fragment.append(this.selection(shape));
+          fragment.append(this.selection(painted));
         }
       }
       this.svg.replaceChildren(fragment);

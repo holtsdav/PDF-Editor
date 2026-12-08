@@ -1,45 +1,90 @@
 import { setTooltip } from 'obsidian';
 import { cssColor, parseColor } from '../pdf/text-format';
 import type { PdfColor } from '../pdf/text-format';
-import { parseSize } from './custom-sizes';
-export { LINE_WIDTH_RANGE, TEXT_SIZE_RANGE, parseSize } from './custom-sizes';
+import { SLIDER_STEPS, formatSize, parseSize, sizeToSlider, sliderToSize } from './custom-sizes';
+export {
+  LINE_WIDTH_RANGE,
+  SLIDER_STEPS,
+  TEXT_SIZE_RANGE,
+  formatSize,
+  parseSize,
+  sizeToSlider,
+  sliderToSize,
+} from './custom-sizes';
+
+export interface CustomColorControl {
+  element: HTMLElement;
+  input: HTMLInputElement;
+  setColor(color: PdfColor, active?: boolean): void;
+  setDisabled(disabled: boolean): void;
+}
+
+export interface CustomSizeControl {
+  element: HTMLElement;
+  slider: HTMLInputElement;
+  setValue(value: number): void;
+  setDisabled(disabled: boolean): void;
+  cancel(): boolean;
+}
 
 /**
- * A colour picker swatch after a palette. It shows a rainbow ring until a colour
- * outside the palette is chosen, then that colour. Choosing previews live (input) and
- * applies once (change), so a drag across the picker is one edit.
+ * A colour picker swatch after a palette. It shows a clean rainbow wheel until a colour
+ * outside the palette is active, then shows that colour with a small rainbow badge and
+ * the same selected ring style as preset swatches.
  */
 export function customColorSwatch(
   parent: HTMLElement,
   options: {
     color: PdfColor;
     palette: readonly string[];
+    active?: boolean;
     pick(color: PdfColor): void;
     preview?(color: PdfColor): void;
     cls?: string;
   },
-): HTMLInputElement {
-  const current = cssColor(options.color);
-  const custom = !options.palette.some((hex) => hex.toLowerCase() === current.toLowerCase());
-  const input = parent.createEl('input', {
+): CustomColorControl {
+  const wrap = parent.createEl('label', {
     cls: ['pfs-custom-color', ...(options.cls ? [options.cls] : [])],
+  });
+  wrap.createSpan({ cls: 'pfs-custom-color-disc', attr: { 'aria-hidden': 'true' } });
+  wrap.createSpan({ cls: 'pfs-custom-color-badge', attr: { 'aria-hidden': 'true' } });
+  const input = wrap.createEl('input', {
+    cls: 'pfs-custom-color-input',
     attr: {
       type: 'color',
       'aria-label': 'Custom color',
-      'aria-pressed': String(custom),
     },
   });
-  input.value = current;
-  input.classList.toggle('is-custom', custom);
-  setTooltip(input, 'Custom color');
-  input.addEventListener('pointerdown', (event) => event.stopPropagation());
-  input.addEventListener('input', () => options.preview?.(parseColor(input.value)));
-  input.addEventListener('change', () => {
-    input.classList.add('is-custom');
-    input.setAttribute('aria-pressed', 'true');
-    options.pick(parseColor(input.value));
+  setTooltip(wrap, 'Custom color');
+  const inPalette = (hex: string) =>
+    options.palette.some((item) => item.toLowerCase() === hex.toLowerCase());
+  const setColor = (color: PdfColor, active = true) => {
+    const hex = cssColor(color);
+    const custom = active && !inPalette(hex);
+    input.value = hex;
+    wrap.style.setProperty('--pfs-custom-color', hex);
+    wrap.classList.toggle('is-custom', custom);
+    input.setAttribute('aria-pressed', String(custom));
+  };
+  const setDisabled = (disabled: boolean) => {
+    input.disabled = disabled;
+    wrap.classList.toggle('is-disabled', disabled);
+  };
+  setColor(options.color, options.active ?? true);
+  // Keep selection-bar or parent pointerdown/mousedown handlers from blocking the picker.
+  wrap.addEventListener('pointerdown', (event) => event.stopPropagation());
+  wrap.addEventListener('mousedown', (event) => event.stopPropagation());
+  input.addEventListener('input', () => {
+    const value = parseColor(input.value);
+    setColor(value, true);
+    options.preview?.(value);
   });
-  return input;
+  input.addEventListener('change', () => {
+    const value = parseColor(input.value);
+    setColor(value, true);
+    options.pick(value);
+  });
+  return { element: wrap, input, setColor, setDisabled };
 }
 
 /** Open the system colour picker on its own (from a menu item) and apply the choice. */
@@ -64,9 +109,9 @@ export function pickColor(doc: Document, color: PdfColor, pick: (color: PdfColor
 }
 
 /**
- * A small "custom size" field after preset size buttons. It commits on Enter or when
- * focus leaves, rejects values outside the range and shows the current size when it is
- * not one of the presets.
+ * A slider with a numeric value label under preset size buttons.
+ * Dragging previews live and commits once on release; double-clicking the number edits it
+ * directly (Enter/blur commits, Escape cancels, invalid or out-of-range input reverts).
  */
 export function customSizeInput(
   parent: HTMLElement,
@@ -77,50 +122,214 @@ export function customSizeInput(
     label: string;
     unit?: string;
     disabled?: boolean;
+    begin?(): boolean;
+    preview?(value: number): void;
+    finish?(cancel: boolean, value: number): void;
     change(value: number): void;
   },
-): HTMLInputElement {
+): CustomSizeControl {
+  const doc = parent.ownerDocument;
+  const unit = options.unit ?? 'pt';
   const wrap = parent.createDiv({ cls: 'pfs-custom-size' });
-  const input = wrap.createEl('input', {
+  const slider = wrap.createEl('input', {
+    cls: 'pfs-size-slider',
+    attr: {
+      type: 'range',
+      min: '0',
+      max: String(SLIDER_STEPS),
+      step: '1',
+      'aria-label': options.label,
+      'aria-valuemin': String(options.range.min),
+      'aria-valuemax': String(options.range.max),
+    },
+  });
+  const valueWrap = wrap.createDiv({ cls: 'pfs-size-value-wrap' });
+  const valueLabel = valueWrap.createSpan({ cls: 'pfs-size-value' });
+  const editInput = valueWrap.createEl('input', {
+    cls: 'pfs-size-edit',
     attr: {
       type: 'text',
       inputmode: 'decimal',
-      'aria-label': options.label,
-      placeholder: `${options.range.min}–${options.range.max}`,
+      spellcheck: 'false',
+      'aria-label': `${options.label} value`,
     },
   });
-  wrap.createSpan({ cls: 'pfs-custom-size-unit', text: options.unit ?? 'pt' });
-  const custom = !options.presets.includes(options.value);
-  input.value = custom ? String(options.value) : '';
-  wrap.classList.toggle('is-custom', custom);
-  input.disabled = !!options.disabled;
-  setTooltip(input, options.label);
-  let committed = custom ? options.value : undefined;
-  const commit = () => {
-    if (!input.value.trim()) {
-      wrap.classList.remove('is-invalid');
-      return;
-    }
-    const value = parseSize(input.value, options.range);
-    wrap.classList.toggle('is-invalid', value === undefined);
-    // A preset choice clears is-custom, so the same custom size applies again after it.
-    if (value !== undefined && (value !== committed || !wrap.classList.contains('is-custom'))) {
-      committed = value;
-      input.value = String(value);
-      wrap.classList.add('is-custom');
-      options.change(value);
+  editInput.hidden = true;
+  valueWrap.createSpan({
+    cls: 'pfs-custom-size-unit',
+    text: unit,
+    attr: { 'aria-hidden': 'true' },
+  });
+  setTooltip(valueWrap, 'Double-click to edit');
+
+  let current = options.value;
+  let disabled = !!options.disabled;
+  let dragging = false;
+  let dragStart = current;
+  let editing = false;
+  let releaseTimer: number | undefined;
+
+  const clearReleaseTimer = () => {
+    if (releaseTimer !== undefined) {
+      doc.defaultView?.clearTimeout(releaseTimer);
+      releaseTimer = undefined;
     }
   };
-  input.addEventListener('pointerdown', (event) => event.stopPropagation());
-  input.addEventListener('keydown', (event) => {
+  const sync = (value: number) => {
+    current = value;
+    const pos = sizeToSlider(value, options.range);
+    slider.value = String(pos);
+    slider.style.setProperty('--pfs-slider-pct', `${(pos / SLIDER_STEPS) * 100}%`);
+    const formatted = formatSize(value);
+    valueLabel.textContent = formatted;
+    slider.setAttribute('aria-valuenow', formatted);
+    slider.setAttribute('aria-valuetext', `${formatted} ${unit}`);
+    const custom = !options.presets.some((preset) => Math.abs(preset - value) < 0.001);
+    wrap.classList.toggle('is-custom', custom);
+  };
+  const setDisabled = (next: boolean) => {
+    disabled = next;
+    slider.disabled = next;
+    editInput.disabled = next;
+    wrap.classList.toggle('is-disabled', next);
+    if (next && editing) {
+      finishEdit(false);
+    }
+  };
+  const cancel = (): boolean => {
+    clearReleaseTimer();
+    if (!dragging) {
+      return false;
+    }
+    dragging = false;
+    sync(dragStart);
+    options.finish?.(true, dragStart);
+    return true;
+  };
+  const finishEdit = (commit: boolean) => {
+    if (!editing) {
+      return;
+    }
+    editing = false;
+    valueWrap.classList.remove('is-editing');
+    editInput.hidden = true;
+    valueLabel.hidden = false;
+    if (!commit) {
+      return;
+    }
+    const parsed = parseSize(editInput.value, options.range);
+    if (parsed !== undefined) {
+      sync(parsed);
+      options.change(parsed);
+    }
+  };
+
+  sync(current);
+  setDisabled(disabled);
+
+  slider.addEventListener('pointerdown', (event) => {
+    event.stopPropagation();
+    clearReleaseTimer();
+  });
+  slider.addEventListener('input', () => {
+    clearReleaseTimer();
+    const next = sliderToSize(Number(slider.value), options.range);
+    if (!dragging) {
+      if (options.begin && !options.begin()) {
+        sync(current);
+        return;
+      }
+      dragStart = current;
+      dragging = true;
+    }
+    sync(next);
+    options.preview?.(next);
+  });
+  slider.addEventListener('change', () => {
+    clearReleaseTimer();
+    const next = sliderToSize(Number(slider.value), options.range);
+    sync(next);
+    if (dragging) {
+      dragging = false;
+      if (options.finish) {
+        options.finish(false, next);
+      } else {
+        options.change(next);
+      }
+    } else {
+      options.change(next);
+    }
+  });
+  slider.addEventListener('pointerup', () => {
+    if (!dragging) {
+      return;
+    }
+    // If a drag returned to its starting position, change may not fire; release the gesture cleanly.
+    clearReleaseTimer();
+    releaseTimer = doc.defaultView?.setTimeout(() => {
+      releaseTimer = undefined;
+      if (!dragging) {
+        return;
+      }
+      const next = sliderToSize(Number(slider.value), options.range);
+      dragging = false;
+      if (options.finish) {
+        options.finish(next === dragStart, next);
+      } else if (next !== dragStart) {
+        options.change(next);
+      }
+    }, 0);
+  });
+  slider.addEventListener('pointercancel', () => {
+    cancel();
+  });
+  slider.addEventListener('keydown', (event) => {
+    if (event.key === 'Escape' && dragging) {
+      event.preventDefault();
+      event.stopPropagation();
+      cancel();
+    }
+  });
+
+  valueWrap.addEventListener('pointerdown', (event) => event.stopPropagation());
+  valueWrap.addEventListener('dblclick', (event) => {
+    if (disabled || editing) {
+      return;
+    }
+    event.preventDefault();
+    event.stopPropagation();
+    cancel();
+    editing = true;
+    valueWrap.classList.add('is-editing');
+    valueLabel.hidden = true;
+    editInput.hidden = false;
+    editInput.value = formatSize(current);
+    editInput.focus({ preventScroll: true });
+    editInput.select();
+  });
+  editInput.addEventListener('pointerdown', (event) => event.stopPropagation());
+  editInput.addEventListener('keydown', (event) => {
     event.stopPropagation();
     if (event.key === 'Enter') {
       event.preventDefault();
-      commit();
+      finishEdit(true);
     } else if (event.key === 'Escape') {
-      input.blur();
+      event.preventDefault();
+      finishEdit(false);
     }
   });
-  input.addEventListener('change', commit);
-  return input;
+  editInput.addEventListener('blur', () => {
+    finishEdit(true);
+  });
+
+  return {
+    element: wrap,
+    slider,
+    setValue: (value: number) => {
+      cancel();
+      sync(value);
+    },
+    setDisabled,
+    cancel,
+  };
 }

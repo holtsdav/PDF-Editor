@@ -40,7 +40,7 @@ import { hitsStroke } from '../pdf/ink-geometry';
 import { ImageLayer } from './image-layer';
 import { imageMime, imageSize, storedImage } from '../pdf/image-engine';
 import type { PdfImage, QuarterTurn } from '../pdf/image-engine';
-import type { ShapeStyle } from './shape-layer';
+import type { ShapePreview, ShapeStyle } from './shape-layer';
 import type { PdfShape, ShapeKind } from '../pdf/shape-engine';
 import { shapeRect } from '../pdf/shape-engine';
 
@@ -224,7 +224,13 @@ export class TextEditor extends Component {
   private letterSpacing = 0;
   private lineSpacing = 1.2;
   private textAlignment: 'left' | 'center' | 'right' = 'left';
-  private formatPreview?: { name?: string; letterSpacing: number; lineSpacing: number };
+  private formatPreview?: {
+    name?: string;
+    letterSpacing?: number;
+    lineSpacing?: number;
+    fontSize?: number;
+  };
+  private shapePreview?: ShapePreview;
   private selected?: string;
   private selectedStroke?: string;
   private focused?: { input: HTMLInputElement | HTMLTextAreaElement; page: number; name: string };
@@ -1204,6 +1210,9 @@ export class TextEditor extends Component {
       return;
     }
     this.closePopover();
+    if (tool !== 'shape') {
+      this.closeShapeMenu();
+    }
     this.selection?.cancel();
     this.selection?.clear();
     const retain = tool === 'select' || tool === 'text' ? this.activeBox : undefined;
@@ -2128,8 +2137,58 @@ export class TextEditor extends Component {
                 const preview = this.formatPreview;
                 this.formatPreview = undefined;
                 try {
-                  if (!cancel && preview && valid()) {
+                  if (
+                    !cancel &&
+                    preview?.letterSpacing !== undefined &&
+                    preview.lineSpacing !== undefined &&
+                    valid()
+                  ) {
                     changeSpacing(preview.letterSpacing, preview.lineSpacing);
+                  }
+                } finally {
+                  signature = undefined;
+                  release?.();
+                  release = undefined;
+                  this.refresh();
+                }
+              },
+            },
+            sizePreview: {
+              read: () => (field ? (currentField()?.fontSize ?? this.fontSize) : this.fontSize),
+              begin: () => {
+                if (!valid()) {
+                  return false;
+                }
+                if (field) {
+                  this.selected = field.name;
+                }
+                signature = field ? JSON.stringify(currentField()) : undefined;
+                release = session.beginGesture();
+                return true;
+              },
+              preview: (fontSize) => {
+                if (!valid()) {
+                  return;
+                }
+                this.formatPreview = { name: field?.name, fontSize };
+                this.refresh();
+                for (const entry of this.layers.values()) {
+                  for (const control of entry.controls.values()) {
+                    if (control.input.dataset.pdfField === field?.name) {
+                      this.growField(entry, control, true);
+                    }
+                  }
+                }
+              },
+              finish: (cancel, fontSize) => {
+                this.formatPreview = undefined;
+                try {
+                  if (!cancel && valid()) {
+                    const fontFamily = currentField()?.fontFamily ?? this.textFamily;
+                    this.fontSize = fontSize;
+                    this.rememberPreferences();
+                    formatTarget({ fontFamily, fontSize });
+                    this.updateStatus();
                   }
                 } finally {
                   signature = undefined;
@@ -3150,7 +3209,7 @@ export class TextEditor extends Component {
         },
       });
       // Keep the PDF text selection for the highlight while the picker is open.
-      custom.addEventListener('pointerdown', () => this.capturePressedSelection());
+      custom.element.addEventListener('pointerdown', () => this.capturePressedSelection());
     }
     const box = anchor.getBoundingClientRect();
     const view = doc.defaultView!;
@@ -3260,9 +3319,18 @@ export class TextEditor extends Component {
       return;
     }
     const { quads, last } = found;
-    const highlighted = [...quads].some(
-      ([entry, rects]) => this.session!.highlightsAt(entry.page.number, rects).length,
+    const existingMarks = [...quads].flatMap(([entry, rects]) =>
+      this.session!.highlightsAt(entry.page.number, rects),
     );
+    const highlighted = existingMarks.length > 0;
+    const firstColor = existingMarks[0]?.color;
+    const activeColor =
+      firstColor &&
+      existingMarks.every((mark) =>
+        mark.color.every((value, i) => Math.abs(value - firstColor[i]!) < 0.001),
+      )
+        ? firstColor
+        : undefined;
     setAttr(this.highlightButton, 'aria-pressed', String(highlighted));
     setTooltip(
       this.highlightButton,
@@ -3280,7 +3348,7 @@ export class TextEditor extends Component {
       swatch.style.backgroundColor = cssColor(color);
       swatch.classList.toggle(
         'is-active',
-        color.every((v, i) => v === this.markColor[i]),
+        !!activeColor && color.every((v, i) => Math.abs(v - activeColor[i]!) < 0.001),
       );
       setTooltip(swatch, `Highlight ${name.toLowerCase()}`);
       swatch.addEventListener('click', () => {
@@ -3291,7 +3359,8 @@ export class TextEditor extends Component {
     }
     // The selection was captured when the bar opened, so the picker may take focus.
     customColorSwatch(bar, {
-      color: this.markColor,
+      color: activeColor ?? this.markColor,
+      active: !!activeColor,
       palette: MARK_COLORS.map(({ color }) => cssColor(color)),
       pick: (color) => {
         this.markColor = color;
@@ -4697,6 +4766,7 @@ export class TextEditor extends Component {
       tool: () => this.tool,
       style: () => this.shapeStyle,
       selected: () => this.selectedShape,
+      preview: () => this.shapePreview,
       select: (id) => {
         this.selectedShape = id;
         this.selectedImage = undefined;
@@ -4732,25 +4802,6 @@ export class TextEditor extends Component {
       menu.createDiv({ cls: 'pfs-property-label', text: label });
       return menu.createDiv({ cls, attr: { role: 'group', 'aria-label': label } });
     };
-    const choice = (
-      parent: HTMLElement,
-      label: string,
-      pressed: boolean,
-      cls: string,
-      apply: () => void,
-    ) => {
-      const element = parent.createEl('button', {
-        cls,
-        attr: { type: 'button', 'aria-label': label, 'aria-pressed': String(pressed) },
-      });
-      element.addEventListener('pointerdown', (event) => event.preventDefault());
-      element.addEventListener('click', () => {
-        apply();
-        this.closeShapeMenu();
-        this.toggleShapeMenu(anchor);
-      });
-      return element;
-    };
     const selected = () =>
       this.session?.snapshot.shapes?.find((item) => item.id === this.selectedShape);
     const restyle = (update: Parameters<TextSession['updateShape']>[1]) => {
@@ -4764,88 +4815,178 @@ export class TextEditor extends Component {
         }
       }
     };
+    // Picking options when no existing shape is selected configures the next drawn shape.
+    const activateIfDrawing = () => {
+      if (!selected() && this.tool !== 'shape') {
+        this.setTool('shape');
+      }
+    };
+    const kindButtons = new Map<ShapeKind, HTMLButtonElement>();
+    const fillButtons = new Map<boolean, HTMLButtonElement>();
+    const colorButtons: { color: PdfColor; element: HTMLButtonElement }[] = [];
+    const widthButtons: { width: number; element: HTMLButtonElement }[] = [];
+    let previewColor: PdfColor | undefined;
+    let previewWidth: number | undefined;
+    const syncUi = () => {
+      const activeColor = previewColor ?? this.shapeStyle.color;
+      const activeWidth = previewWidth ?? this.shapeStyle.width;
+      const boxedKind = this.shapeStyle.kind === 'rectangle' || this.shapeStyle.kind === 'ellipse';
+      const fillDisabled = !boxedKind && !selected()?.box;
+      for (const [kind, element] of kindButtons) {
+        element.setAttribute('aria-pressed', String(this.shapeStyle.kind === kind));
+      }
+      for (const [filled, element] of fillButtons) {
+        element.setAttribute('aria-pressed', String(this.shapeStyle.filled === filled));
+        element.disabled = fillDisabled;
+      }
+      for (const { color, element } of colorButtons) {
+        element.setAttribute(
+          'aria-pressed',
+          String(color.every((v, i) => Math.abs(v - activeColor[i]!) < 0.001)),
+        );
+      }
+      customColor.setColor(activeColor);
+      for (const { width, element } of widthButtons) {
+        element.setAttribute('aria-pressed', String(Math.abs(width - activeWidth) < 0.001));
+      }
+    };
+    const choice = (parent: HTMLElement, label: string, cls: string, apply: () => void) => {
+      const element = parent.createEl('button', {
+        cls,
+        attr: { type: 'button', 'aria-label': label },
+      });
+      element.addEventListener('pointerdown', (event) => event.preventDefault());
+      element.addEventListener('click', () => {
+        apply();
+        syncUi();
+      });
+      return element;
+    };
     const kinds = section('Type', 'pfs-shape-tiles');
     for (const { kind, label, icon } of SHAPE_KINDS) {
-      const element = choice(kinds, label, this.shapeStyle.kind === kind, 'pfs-shape-tile', () => {
+      const element = choice(kinds, label, 'pfs-shape-tile', () => {
         this.shapeStyle = { ...this.shapeStyle, kind };
         setIcon(this.tools.get('shape')!, icon);
         this.setTool('shape');
       });
       setIcon(element.createSpan({ cls: 'pfs-shape-tile-icon' }), icon);
       element.createSpan({ text: label });
+      kindButtons.set(kind, element);
     }
-    const boxedKind = this.shapeStyle.kind === 'rectangle' || this.shapeStyle.kind === 'ellipse';
     const fill = section('Style', 'pfs-shape-tiles is-two');
     for (const filled of [false, true]) {
-      const element = choice(
-        fill,
-        filled ? 'Filled' : 'Outline only',
-        this.shapeStyle.filled === filled,
-        'pfs-shape-tile',
-        () => {
-          this.shapeStyle = { ...this.shapeStyle, filled };
-          restyle({ fill: filled ? (selected()?.color ?? this.shapeStyle.color) : null });
-        },
-      );
+      const element = choice(fill, filled ? 'Filled' : 'Outline only', 'pfs-shape-tile', () => {
+        this.shapeStyle = { ...this.shapeStyle, filled };
+        restyle({ fill: filled ? (selected()?.color ?? this.shapeStyle.color) : null });
+        activateIfDrawing();
+      });
       element.createSpan({ cls: `pfs-shape-fill-sample${filled ? ' is-filled' : ''}` });
       element.createSpan({ text: filled ? 'Filled' : 'Outline' });
-      element.disabled = !boxedKind && !selected()?.box;
+      fillButtons.set(filled, element);
     }
     const colors = section('Color', 'pfs-color-grid');
     for (const { name, color } of SHAPE_COLORS) {
-      const element = choice(
-        colors,
-        name,
-        color.every((v, i) => v === this.shapeStyle.color[i]),
-        'pfs-swatch',
-        () => {
-          this.shapeStyle = { ...this.shapeStyle, color };
-          const shape = selected();
-          restyle({ color, ...(shape?.fill ? { fill: color } : {}) });
-        },
-      );
-      element.style.setProperty('--swatch', cssColor(color));
-      setIcon(element.createSpan({ cls: 'pfs-swatch-check' }), 'check');
-    }
-    customColorSwatch(colors, {
-      color: this.shapeStyle.color,
-      palette: SHAPE_COLORS.map(({ color }) => cssColor(color)),
-      pick: (color) => {
+      const element = choice(colors, name, 'pfs-swatch', () => {
+        previewColor = undefined;
+        this.shapePreview = undefined;
         this.shapeStyle = { ...this.shapeStyle, color };
         const shape = selected();
         restyle({ color, ...(shape?.fill ? { fill: color } : {}) });
-        this.closeShapeMenu();
-        this.toggleShapeMenu(anchor);
+        activateIfDrawing();
+      });
+      element.style.setProperty('--swatch', cssColor(color));
+      setIcon(element.createSpan({ cls: 'pfs-swatch-check' }), 'check');
+      colorButtons.push({ color, element });
+    }
+    const customColor = customColorSwatch(colors, {
+      color: this.shapeStyle.color,
+      palette: SHAPE_COLORS.map(({ color }) => cssColor(color)),
+      preview: (color) => {
+        previewColor = color;
+        const shape = selected();
+        if (shape) {
+          this.shapePreview = { id: shape.id, color, ...(shape.fill ? { fill: color } : {}) };
+          this.refresh();
+        }
+        syncUi();
+      },
+      pick: (color) => {
+        previewColor = undefined;
+        this.shapePreview = undefined;
+        this.shapeStyle = { ...this.shapeStyle, color };
+        const shape = selected();
+        restyle({ color, ...(shape?.fill ? { fill: color } : {}) });
+        activateIfDrawing();
+        syncUi();
+        this.refresh();
       },
     });
     const widths = section('Thickness', 'pfs-widths');
-    for (const width of SHAPE_WIDTHS) {
-      const element = choice(
-        widths,
-        `${width} pt line`,
-        this.shapeStyle.width === width,
-        'pfs-width-option',
-        () => {
-          this.shapeStyle = { ...this.shapeStyle, width };
-          restyle({ width });
-        },
-      );
-      const stroke = element.createSpan({ cls: 'pfs-width-track' }).createSpan();
-      stroke.style.height = `${width}px`;
-      element.createSpan({ text: `${width} pt` });
-    }
-    customSizeInput(widths, {
+    let releaseWidth: (() => void) | undefined;
+    let previewShapeId: string | undefined;
+    const widthControl = customSizeInput(widths, {
       value: this.shapeStyle.width,
       presets: SHAPE_WIDTHS,
       range: LINE_WIDTH_RANGE,
       label: 'Custom thickness',
+      begin: () => {
+        const shape = selected();
+        previewShapeId = shape?.id;
+        releaseWidth?.();
+        releaseWidth = shape ? this.session?.beginGesture() : undefined;
+        return true;
+      },
+      preview: (width) => {
+        previewWidth = width;
+        if (previewShapeId) {
+          this.shapePreview = { id: previewShapeId, width };
+          this.refresh();
+        }
+        syncUi();
+      },
+      finish: (cancel, width) => {
+        previewWidth = undefined;
+        previewShapeId = undefined;
+        this.shapePreview = undefined;
+        const release = releaseWidth;
+        releaseWidth = undefined;
+        try {
+          if (!cancel) {
+            this.shapeStyle = { ...this.shapeStyle, width };
+            restyle({ width });
+            activateIfDrawing();
+          }
+        } finally {
+          release?.();
+          syncUi();
+          this.refresh();
+        }
+      },
       change: (width) => {
+        previewWidth = undefined;
+        this.shapePreview = undefined;
         this.shapeStyle = { ...this.shapeStyle, width };
         restyle({ width });
-        this.closeShapeMenu();
-        this.toggleShapeMenu(anchor);
+        activateIfDrawing();
+        syncUi();
       },
     });
+    // Preset buttons go before the slider row inside the grid.
+    for (const width of SHAPE_WIDTHS) {
+      const element = choice(widths, `${width} pt line`, 'pfs-width-option', () => {
+        widthControl.cancel();
+        this.shapeStyle = { ...this.shapeStyle, width };
+        restyle({ width });
+        activateIfDrawing();
+        widthControl.setValue(width);
+      });
+      const stroke = element.createSpan({ cls: 'pfs-width-track' }).createSpan();
+      stroke.style.height = `${width}px`;
+      element.createSpan({ text: `${width} pt` });
+      widths.insertBefore(element, widthControl.element);
+      widthButtons.push({ width, element });
+    }
+    syncUi();
     const box = anchor.getBoundingClientRect();
     const view = doc.defaultView!;
     menu.style.left = `${Math.max(8, Math.min(box.left - 120, view.innerWidth - 288))}px`;
@@ -4857,17 +4998,38 @@ export class TextEditor extends Component {
         !(event.target instanceof view.Node) ||
         (!menu.contains(event.target) && !anchor.contains(event.target))
       ) {
+        // Dismissing the menu by clicking the page must not draw a stray shape or switch to Select.
+        const dismissPage =
+          this.tool === 'shape' &&
+          event.target instanceof view.Element &&
+          !!event.target.closest('.pdf-form-studio-layer');
         this.closeShapeMenu();
+        if (dismissPage) {
+          event.preventDefault();
+          event.stopPropagation();
+        }
       }
     };
     const key = (event: KeyboardEvent) => {
       if (event.key === 'Escape') {
+        if (widthControl.cancel()) {
+          event.preventDefault();
+          event.stopPropagation();
+          return;
+        }
         this.closeShapeMenu();
       }
     };
     doc.addEventListener('pointerdown', outside, true);
     doc.addEventListener('keydown', key, true);
     this.closeShapeMenuListeners = () => {
+      widthControl.cancel();
+      if (this.shapePreview) {
+        this.shapePreview = undefined;
+        this.refresh();
+      }
+      releaseWidth?.();
+      releaseWidth = undefined;
       doc.removeEventListener('pointerdown', outside, true);
       doc.removeEventListener('keydown', key, true);
     };
@@ -5077,6 +5239,17 @@ export class TextEditor extends Component {
     });
     const row = doc.win.createDiv();
     row.className = 'pfs-mark-row';
+    let currentMarkColor = mark.color;
+    const markSwatches: { color: PdfColor; element: HTMLButtonElement }[] = [];
+    const syncMarkColors = () => {
+      for (const { color, element } of markSwatches) {
+        element.classList.toggle(
+          'is-active',
+          color.every((v, i) => Math.abs(v - currentMarkColor[i]!) < 0.001),
+        );
+      }
+      markCustomColor.setColor(currentMarkColor);
+    };
     for (const { name, color } of colorsFor(mark.kind)) {
       const swatch = doc.win.createEl('button');
       swatch.type = 'button';
@@ -5086,35 +5259,41 @@ export class TextEditor extends Component {
       swatch.addEventListener('click', () => {
         try {
           this.session!.updateMark(id, { color });
+          currentMarkColor = color;
           if (mark.kind === 'highlight') {
             this.markColor = color;
           } else if (mark.kind !== 'note') {
             this.lineColor = color;
           }
+          syncMarkColors();
           this.scheduleSave();
         } catch (error) {
           this.showError(error);
         }
       });
+      markSwatches.push({ color, element: swatch });
       row.append(swatch);
     }
-    customColorSwatch(row, {
+    const markCustomColor = customColorSwatch(row, {
       color: mark.color,
       palette: colorsFor(mark.kind).map(({ color }) => cssColor(color)),
       pick: (color) => {
         try {
           this.session!.updateMark(id, { color });
+          currentMarkColor = color;
           if (mark.kind === 'highlight') {
             this.markColor = color;
           } else if (mark.kind !== 'note') {
             this.lineColor = color;
           }
+          syncMarkColors();
           this.scheduleSave();
         } catch (error) {
           this.showError(error);
         }
       },
     });
+    syncMarkColors();
     const spacer = doc.win.createSpan();
     spacer.className = 'pfs-mark-spacer';
     row.append(spacer);
@@ -5387,11 +5566,14 @@ export class TextEditor extends Component {
     rotation: number,
     widget?: TextWidget,
   ): void {
+    const previewSize =
+      this.formatPreview?.name === field.name ? this.formatPreview.fontSize : undefined;
     if (this.formatPreview?.name === field.name) {
       field = { ...field, ...this.formatPreview };
     }
     // Refresh runs on every keystroke; rewriting identical styles for every box is wasted work.
     const { viewport } = entry.page;
+    const size = previewSize ?? widget?.fontSize ?? field.fontSize;
     const layout = JSON.stringify([
       rect,
       rotation,
@@ -5401,7 +5583,7 @@ export class TextEditor extends Component {
       viewport.rotation,
       field.fontFamily,
       widget?.color ?? field.color,
-      widget?.fontSize ?? field.fontSize,
+      size,
       field.fontSize,
       field.alignment,
       widget?.appearance,
@@ -5424,7 +5606,6 @@ export class TextEditor extends Component {
     frame.style.transform = `rotate(${angle}deg)`;
     input.style.fontFamily = `'${fontFaces[field.fontFamily]}', ${field.fontFamily === 'serif' ? 'serif' : field.fontFamily === 'mono' ? 'monospace' : 'sans-serif'}`;
     const color = widget?.color ?? field.color;
-    const size = widget?.fontSize ?? field.fontSize;
     input.style.color = cssColor(color);
     // The caret follows the text colour unless that would be hard to see (white or pale
     // text on the page or the field's own background), then it is dark or light instead.
@@ -6217,6 +6398,7 @@ export class TextEditor extends Component {
 
   onunload(): void {
     this.closePopover();
+    this.closeShapeMenu();
     this.selection?.cancel();
     this.selection?.clear();
     this.endTextEditing();
