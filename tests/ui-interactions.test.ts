@@ -32,12 +32,18 @@ const built = await build({
       name: 'test-host',
       setup(builder) {
         builder.onResolve({ filter: /^obsidian$/ }, () => ({ path: 'host', namespace: 'test' }));
+        builder.onResolve({ filter: /^electron$/ }, () => ({
+          path: 'electron',
+          namespace: 'test',
+        }));
         builder.onResolve({ filter: /\/pdf-font$/ }, () => ({ path: 'font', namespace: 'test' }));
         builder.onLoad({ filter: /.*/, namespace: 'test' }, (args) => ({
           contents:
             args.path === 'font'
               ? 'export const usePdfFont = () => () => {};'
-              : `
+              : args.path === 'electron'
+                ? 'export const clipboard = { writeBuffer(format, buffer) { globalThis.lastClipboardBuffer = { format, buffer }; } };'
+                : `
     export class Component {
       cleanups = []; children = [];
       register(fn) { this.cleanups.push(fn); }
@@ -74,8 +80,14 @@ const built = await build({
     export class Modal extends Component {}
     export class ItemView extends Component {}
     export const normalizePath = (path) => path;
-    export class Notice { constructor(text) { throw new Error(text); } }
-    export const Platform = { isMacOS: false };
+    export class FileSystemAdapter {
+      constructor(base = '/vault') { this.base = base; }
+      getBasePath() { return this.base; }
+      getFullPath(path) { return this.base + '/' + path; }
+    }
+    globalThis.testFileSystemAdapter = FileSystemAdapter;
+    export class Notice { constructor(text) { if (globalThis.onNotice) { globalThis.onNotice(text); return; } throw new Error(text); } }
+    export const Platform = { isMacOS: false, isWin: false };
     export function setTooltip(el, text, options = {}) { el.setAttribute('aria-label', text); el.setAttribute('data-tooltip-classes', (options.classes ?? []).join(' ')); }
     export function setIcon(el) { el.append(el.ownerDocument.createElementNS('http://www.w3.org/2000/svg', 'svg')); }
     export const loadPdfJs = () => { throw new Error('Not used by editor fixture'); };
@@ -93,6 +105,46 @@ await mkdir(new URL('../tmp/ui-tests/', import.meta.url), { recursive: true });
 const moduleUrl = new URL('../tmp/ui-tests/editor.mjs', import.meta.url);
 await writeFile(moduleUrl, built.outputFiles[0]!.text);
 const { TextEditor } = (await import(moduleUrl.href)) as { TextEditor: typeof Editor };
+const copyHost = await build({
+  entryPoints: ['src/compat/copy-pdf.ts'],
+  bundle: true,
+  write: false,
+  format: 'esm',
+  platform: 'node',
+  packages: 'external',
+  plugins: [
+    {
+      name: 'copy-test-host',
+      setup(builder) {
+        builder.onResolve({ filter: /^obsidian$/ }, () => ({ path: 'host', namespace: 'copy' }));
+        builder.onResolve({ filter: /^electron$/ }, () => ({
+          path: 'electron',
+          namespace: 'copy',
+        }));
+        builder.onLoad({ filter: /.*/, namespace: 'copy' }, (args) => ({
+          contents:
+            args.path === 'electron'
+              ? 'export const clipboard = { writeBuffer(format, buffer) { globalThis.lastClipboardBuffer = { format, buffer }; } };'
+              : `
+                export class FileSystemAdapter {
+                  constructor(base = '/vault') { this.base = base; }
+                  getFullPath(path) { return this.base + '/' + path; }
+                }
+                export const Platform = { isMacOS: true, isWin: false };
+              `,
+        }));
+      },
+    },
+  ],
+});
+const copyUrl = new URL('../tmp/ui-tests/copy-pdf.mjs', import.meta.url);
+await writeFile(copyUrl, copyHost.outputFiles[0]!.text);
+const { fileClipboardPayload } = (await import(copyUrl.href)) as {
+  fileClipboardPayload(
+    fullPath: string,
+    platform?: 'darwin' | 'win32' | 'linux',
+  ): { format: string; buffer: Buffer };
+};
 const font = new Uint8Array(
   await readFile(new URL('../assets/fonts/NotoSans-Regular.ttf', import.meta.url)),
 );
@@ -220,7 +272,7 @@ async function fixture(
   const native = {
     identity: {},
     element: doc.querySelector('#editor')!,
-    file: {},
+    file: { path: 'folder/sample & copy.pdf' },
     toolbarHost: () => doc.querySelector('#tools')!,
     answerLineButton: () => scanButton,
     pages: () =>
@@ -3439,6 +3491,67 @@ test('custom size sliders advance on arrow keys, skip hidden edits on Tab, and r
     ]);
     assert.equal(f.session.status, 'saved');
   } finally {
+    f.dispose();
+  }
+});
+
+test('Copy PDF to clipboard button saves pending edits first and formats platform file buffers', async () => {
+  const mac = fileClipboardPayload('/Users/test/A & B <1>.pdf', 'darwin');
+  assert.equal(mac.format, 'NSFilenamesPboardType');
+  assert.match(
+    mac.buffer.toString('utf8'),
+    /<string>\/Users\/test\/A &amp; B &lt;1&gt;\.pdf<\/string>/,
+  );
+  const win = fileClipboardPayload('C:\\Vault\\My File.pdf', 'win32');
+  assert.equal(win.format, 'FileNameW');
+  assert.equal(win.buffer.toString('utf16le'), 'C:\\Vault\\My File.pdf\0');
+  const linux = fileClipboardPayload('/home/test/my file #1.pdf', 'linux');
+  assert.equal(linux.format, 'text/uri-list');
+  assert.equal(linux.buffer.toString('utf8'), 'file:///home/test/my%20file%20%231.pdf\r\n');
+
+  const f = await fixture();
+  const notices: string[] = [];
+  const host = globalThis as {
+    onNotice?: (text: string) => void;
+    lastClipboardBuffer?: { format: string; buffer: Buffer };
+  };
+  host.onNotice = (text) => notices.push(text);
+  host.lastClipboardBuffer = undefined;
+  try {
+    // Provide a FileSystemAdapter-compatible vault adapter on the editor's app instance.
+    const app = (f.editor as unknown as { app: { vault?: unknown } }).app;
+    const copyButton = f.doc.querySelector<HTMLButtonElement>(
+      'button[aria-label="Copy PDF to clipboard"]',
+    )!;
+    assert.ok(copyButton, 'Copy PDF to clipboard button must be present in toolbar');
+    const redoButton = f.doc.querySelector<HTMLButtonElement>('button[aria-label^="Redo"]')!;
+    assert.equal(redoButton.nextElementSibling, copyButton, 'button sits right after Redo');
+
+    // Attach a real stub adapter by reading it through the fixture's editor module via unsupported fallback first.
+    app.vault = { adapter: {} };
+    copyButton.click();
+    await pause(10);
+    assert.match(notices.at(-1) ?? '', /only supported on desktop/i);
+
+    // Now test dirty save before copy with a FileSystemAdapter instance.
+    const field = f.session.add(1, [60, 600, 240, 630], 14, true);
+    f.session.setValue(field.name, 'Saved before copy');
+    assert.equal(f.writes(), 0);
+    // Expose FileSystemAdapter on the bundled host for instanceof check:
+    const adapterCtor = (globalThis as { testFileSystemAdapter?: new (base: string) => unknown })
+      .testFileSystemAdapter!;
+    app.vault = { adapter: new adapterCtor('/vault') };
+    copyButton.click();
+    await pause(40);
+    assert.equal(f.writes(), 1, 'dirty session must save before copying the PDF');
+    const copied = (globalThis as { lastClipboardBuffer?: { format: string; buffer: Buffer } })
+      .lastClipboardBuffer;
+    assert.equal(copied?.format, 'text/uri-list');
+    assert.equal(copied?.buffer.toString('utf8'), 'file:///vault/folder/sample%20&%20copy.pdf\r\n');
+    assert.equal(notices.at(-1), 'Copied PDF to clipboard.');
+  } finally {
+    delete host.onNotice;
+    delete host.lastClipboardBuffer;
     f.dispose();
   }
 });

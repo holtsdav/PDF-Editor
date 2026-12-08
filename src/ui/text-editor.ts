@@ -2,6 +2,7 @@ import { Component, Menu, Modal, Notice, Platform, Scope, setIcon, setTooltip } 
 import type { App } from 'obsidian';
 import type { NativePage, NativePdf, EditorSurface } from '../compat/native-pdf';
 import { pdfRectangle, screenRectangle } from '../compat/native-pdf';
+import { copyPdfFileToClipboard } from '../compat/copy-pdf';
 import type { Rect, TextField, TextWidget } from '../pdf/text-engine';
 import type { BackupKind } from '../pdf/recovery';
 import { usePdfFont } from './pdf-font';
@@ -204,6 +205,9 @@ export class TextEditor extends Component {
   private editControls: HTMLElement;
   private propertiesButton: HTMLButtonElement;
   private redoButton: HTMLButtonElement;
+  private copyPdfButton: HTMLButtonElement;
+  private copyingPdf = false;
+  private copyPdfTimer?: number;
   private popover?: ToolPopover;
   private textFamily: FontFamily = 'sans';
   private textColor: PdfColor = [0.05, 0.05, 0.05];
@@ -536,6 +540,9 @@ export class TextEditor extends Component {
     );
     this.undoButton.setAttribute('aria-keyshortcuts', 'Meta+Z Control+Z');
     this.redoButton.setAttribute('aria-keyshortcuts', 'Meta+Shift+Z Control+Shift+Z');
+    this.copyPdfButton = button(this.editControls, 'Copy PDF to clipboard', 'copy', () => {
+      void this.copyPdfToClipboard();
+    });
     this.status = doc.win.createSpan();
     this.status.className = 'pdf-form-studio-status';
     this.status.setAttribute('role', 'status');
@@ -2436,6 +2443,7 @@ export class TextEditor extends Component {
     }
     setProp(this.undoButton, 'disabled', !session?.canUndoStroke || blocked);
     setProp(this.redoButton, 'disabled', !session?.canRedoStroke || blocked);
+    setProp(this.copyPdfButton, 'disabled', !session || blocked || this.copyingPdf);
     const status = session
       ? {
           saved: 'Saved to PDF',
@@ -6400,7 +6408,47 @@ export class TextEditor extends Component {
     entry.placing = () => !!start;
   }
 
+  private async copyPdfToClipboard(): Promise<void> {
+    if (this.copyingPdf || !this.loaded) {
+      return;
+    }
+    this.copyingPdf = true;
+    setProp(this.copyPdfButton, 'disabled', true);
+    try {
+      if (this.session?.dirty) {
+        await this.session.save();
+      }
+      if (!this.loaded) {
+        return;
+      }
+      copyPdfFileToClipboard(this.app, this.native.file);
+      new Notice('Copied PDF to clipboard.');
+      setIcon(this.copyPdfButton, 'check');
+      const view = this.copyPdfButton.ownerDocument.defaultView;
+      if (this.copyPdfTimer !== undefined) {
+        view?.clearTimeout(this.copyPdfTimer);
+      }
+      this.copyPdfTimer = view?.setTimeout(() => {
+        this.copyPdfTimer = undefined;
+        if (this.loaded) {
+          setIcon(this.copyPdfButton, 'copy');
+        }
+      }, 1500);
+    } catch (error) {
+      new Notice(error instanceof Error ? error.message : String(error));
+    } finally {
+      this.copyingPdf = false;
+      if (this.loaded) {
+        this.refresh();
+      }
+    }
+  }
+
   onunload(): void {
+    if (this.copyPdfTimer !== undefined) {
+      this.copyPdfButton.ownerDocument.defaultView?.clearTimeout(this.copyPdfTimer);
+      this.copyPdfTimer = undefined;
+    }
     this.closePopover();
     this.closeShapeMenu();
     this.selection?.cancel();
