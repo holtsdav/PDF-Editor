@@ -95,6 +95,7 @@ function encodedImage(source: string): Promise<{ pdf: PdfDocument; ref: PDFRef }
 export function releaseImages(): void {
   store.clear();
   encoded.clear();
+  writtenImages.clear();
 }
 
 export function imageMime(bytes: Uint8Array): ImageMime | undefined {
@@ -145,7 +146,8 @@ function fnv(parts: Uint8Array[]): string {
  * A PNG stamp saved without its original bytes: keyed by its image streams and
  * rebuilt as PNG only when it is shown, copied or saved again.
  */
-function storeRebuiltImage(image: PDFRawStream): string | undefined {
+/** Store key of an image stream: its size and the exact bytes of its colour and mask data. */
+function imageKey(image: PDFRawStream): { key: string; width: number; height: number } | undefined {
   const width = image.dict.lookupMaybe(PDFName.of('Width'), PDFNumber)?.asNumber();
   const height = image.dict.lookupMaybe(PDFName.of('Height'), PDFNumber)?.asNumber();
   const mask = image.dict.lookup(PDFName.of('SMask'));
@@ -154,6 +156,21 @@ function storeRebuiltImage(image: PDFRawStream): string | undefined {
   }
   const parts = [image.contents, ...(mask instanceof PDFRawStream ? [mask.contents] : [])];
   const key = `pdf-${width}x${height}-${parts.reduce((n, p) => n + p.length, 0)}-${fnv(parts)}`;
+  return { key, width, height };
+}
+
+/**
+ * The image stream each picture source was last written as. Verification requires the
+ * saved PDF to contain exactly these bytes (colour and transparency), not just a size.
+ */
+const writtenImages = new Map<string, string>();
+
+function storeRebuiltImage(image: PDFRawStream): string | undefined {
+  const found = imageKey(image);
+  if (!found) {
+    return undefined;
+  }
+  const { key, width, height } = found;
   if (!store.has(key)) {
     const detached = detachImage(image);
     let bytes: Uint8Array | undefined;
@@ -363,6 +380,10 @@ export async function writeImages(
       );
       refs = { image: context.register(copy) };
       embedded.set(image.source, refs);
+      const written = copy instanceof PDFRawStream ? imageKey(copy) : undefined;
+      if (written) {
+        writtenImages.set(image.source, written.key);
+      }
     }
     const [x0, y0, x1, y1] = image.box;
     const w = x1 - x0;
@@ -418,17 +439,15 @@ export function verifyImages(
       continue;
     }
     const output = saved.get(image.id);
-    // A saved PNG is read back from its image stream under a new key: compare sizes.
-    const rebuilt = output && store.get(output.source)?.size;
-    const wanted = store.get(image.source);
-    const sameSize =
-      !!rebuilt &&
-      !!wanted &&
-      JSON.stringify(rebuilt) === JSON.stringify(wanted.size ?? imageSize(wanted.bytes));
+    // A saved PNG is read back from its image stream under a new key: it must be the
+    // very image data this save wrote for the picture.
+    const sameImage =
+      !!output &&
+      (output.source === image.source || output.source === writtenImages.get(image.source));
     if (
       !output ||
       output.page !== image.page ||
-      (output.source !== image.source && !sameSize) ||
+      !sameImage ||
       (output.rotation ?? 0) !== (image.rotation ?? 0) ||
       !!output.locked !== !!image.locked ||
       output.box.some((value, index) => Math.abs(value - image.box[index]!) > 0.01)

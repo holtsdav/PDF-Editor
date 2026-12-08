@@ -50,6 +50,15 @@ Requires **Obsidian 1.13.7+**, desktop only. Windows support is unverified.
 
 ## Changelog
 
+### 0.9.0
+
+- Fill checkboxes, radio buttons, dropdowns and list boxes in PDF forms.
+- Highlight, underline and strike through printed text, with comments; add notes; list and export highlights and comments to a note.
+- Draw rectangles, ellipses, lines and arrows, and paste or insert pictures, all saved as standard PDF annotations.
+- Bulleted and numbered lists in text boxes, a right-click menu, a reorganized toolbar, commands for every tool and custom colors and sizes everywhere.
+- PDFs open in Obsidian's viewer by default (existing installs keep the editor); switch per PDF or in the settings.
+- Form choices, markup, shapes, pictures, lists and the reworked menus build on contributions by Milan Daniel Larsen ([@milousparks](https://github.com/milousparks), #37–#40).
+
 ### 0.8.3
 
 - Kept drawing, typing and autosave responsive on larger PDFs by deferring autosave during active pen strokes and IME composition, removing redundant save verification reads and speeding up recovery draft I/O.

@@ -170,6 +170,7 @@ export class ToolPopover extends Component {
           for (const item of widths.querySelectorAll('button')) {
             item.setAttribute('aria-pressed', String(item === b));
           }
+          widths.querySelector('.pfs-custom-size')?.classList.remove('is-custom');
           updatePreview();
         });
       }

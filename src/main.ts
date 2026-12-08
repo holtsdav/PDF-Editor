@@ -1,7 +1,9 @@
 import { FuzzySuggestModal, Modal, Notice, Plugin, TFile, View } from 'obsidian';
+import type { Events } from 'obsidian';
 import { PdfInspectionModal } from './ui/pdf-inspection-modal';
 import { findNativePdfs, watchNativePdfs } from './compat/native-pdf';
 import { PdfSurface } from './ui/pdf-surface';
+import { EXIT_EDITING_EVENT } from './ui/text-editor';
 import { VaultSessions } from './pdf/vault-sessions';
 import { isRecoveryPath, loadBackups } from './pdf/recovery';
 import { loadSavedPreferences, loadToolPreferences } from './pdf/tool-preferences';
@@ -53,22 +55,42 @@ export default class PdfEditor extends Plugin {
   private backups: Record<string, BackupRecord> = {};
   private preferences = loadToolPreferences(null);
   private persistence: Promise<void> = Promise.resolve();
-  /** Per-PDF choice made in this session; falls back to the openInEditor preference. */
-  private editingOverrides = new Map<string, boolean>();
+  /**
+   * Per-PDF choice made in this session; falls back to the openInEditor preference.
+   * Keyed by file identity, so renaming the PDF or a parent folder keeps the choice.
+   */
+  private editingOverrides = new WeakMap<TFile, boolean>();
   private headerActions = new WeakMap<View, HTMLElement>();
 
   private wantsEditor(file: TFile): boolean {
-    return this.editingOverrides.get(file.path) ?? this.sessions.preferences.openInEditor;
+    return this.editingOverrides.get(file) ?? this.sessions.preferences.openInEditor;
   }
 
-  private toggleEditing(file: TFile): void {
+  private async toggleEditing(file: TFile): Promise<void> {
     const next = !this.wantsEditor(file);
-    this.editingOverrides.set(file.path, next);
+    if (!next) {
+      // Leave the editor only once its edits are safely saved.
+      const session = await this.sessions.peek(file)?.catch(() => undefined);
+      if (session?.dirty || (session && session.status !== 'saved')) {
+        try {
+          await session.checkpoint();
+          await session.save();
+        } catch (error) {
+          new Notice(`${file.name} stays in PDF Editor: ${String(error)}`);
+          return;
+        }
+        if (session.dirty || session.status !== 'saved') {
+          new Notice(`${file.name} stays in PDF Editor until its edits are saved.`);
+          return;
+        }
+      }
+    }
+    this.editingOverrides.set(file, next);
     this.scanEditors();
     new Notice(
       next
         ? `Editing ${file.name}. Switch back to use Obsidian's viewer and PDF++.`
-        : `${file.name} is back in Obsidian's PDF viewer. Pending edits are saved first.`,
+        : `${file.name} is back in Obsidian's PDF viewer.`,
     );
   }
 
@@ -93,7 +115,7 @@ export default class PdfEditor extends Plugin {
           }
         ).addAction('pencil', 'Edit in PDF Editor', () => {
           if (view.file) {
-            this.toggleEditing(view.file);
+            void this.toggleEditing(view.file);
           }
         });
         this.headerActions.set(view, action);
@@ -191,7 +213,7 @@ export default class PdfEditor extends Plugin {
           return false;
         }
         if (!checking) {
-          this.toggleEditing(file);
+          void this.toggleEditing(file);
         }
         return true;
       },
@@ -261,13 +283,16 @@ export default class PdfEditor extends Plugin {
         }
       }),
     );
+    // The editor's own "Open in Obsidian's PDF viewer" (also inside notes).
+    this.registerEvent(
+      (this.app.workspace as Events).on(EXIT_EDITING_EVENT, (file: unknown) => {
+        if (file instanceof TFile) {
+          void this.toggleEditing(file);
+        }
+      }),
+    );
     this.registerEvent(
       this.app.vault.on('rename', (file, oldPath) => {
-        const override = this.editingOverrides.get(oldPath);
-        if (override !== undefined) {
-          this.editingOverrides.delete(oldPath);
-          this.editingOverrides.set(file.path, override);
-        }
         void this.sessions.renamed(file, oldPath).catch((error) => new Notice(String(error)));
       }),
     );
@@ -283,7 +308,7 @@ export default class PdfEditor extends Plugin {
             )
             .setIcon('pencil')
             .setSection('pdf-editor')
-            .onClick(() => this.toggleEditing(file)),
+            .onClick(() => void this.toggleEditing(file)),
         );
         menu.addItem((item) =>
           item

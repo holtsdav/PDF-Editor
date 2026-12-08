@@ -103,7 +103,8 @@ export function customSizeInput(
     }
     const value = parseSize(input.value, options.range);
     wrap.classList.toggle('is-invalid', value === undefined);
-    if (value !== undefined && value !== committed) {
+    // A preset choice clears is-custom, so the same custom size applies again after it.
+    if (value !== undefined && (value !== committed || !wrap.classList.contains('is-custom'))) {
       committed = value;
       input.value = String(value);
       wrap.classList.add('is-custom');

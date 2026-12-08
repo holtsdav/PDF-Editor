@@ -105,6 +105,8 @@ interface AnswerLine {
   page: number;
   rect: Rect;
 }
+/** Workspace event asking the plugin to show this editor's PDF in Obsidian's viewer. */
+export const EXIT_EDITING_EVENT = 'pdf-editor:exit-editing';
 /** Width in PDF points of a text box placed with a click; it widens while typed into. */
 const DEFAULT_BOX_WIDTH = 100;
 const objectClipboardType = 'application/x-pdf-editor-objects';
@@ -150,6 +152,8 @@ interface FieldControl {
 interface ChoiceControl {
   frame: HTMLElement;
   select?: HTMLSelectElement;
+  /** List boxes: clears the chosen option (they have no empty entry). */
+  clear?: HTMLButtonElement;
   layout?: string;
 }
 interface PageLayer {
@@ -2517,7 +2521,7 @@ export class TextEditor extends Component {
       modal.open();
     });
     item('exit', "Open in Obsidian's PDF viewer", 'book-open', () =>
-      commands?.executeCommandById('pdf-editor:toggle-pdf-editing'),
+      this.app.workspace.trigger(EXIT_EDITING_EVENT, this.native.file),
     );
     const bounds = anchor.getBoundingClientRect();
     menu.showAtPosition({ x: bounds.left, y: bounds.bottom }, anchor.ownerDocument);
@@ -5255,6 +5259,20 @@ export class TextEditor extends Component {
       select.addEventListener('change', () => apply(select.value));
       frame.append(select);
       control = { frame, select };
+      if (kind === 'list') {
+        const clear = frame.createEl('button', {
+          cls: 'pfs-choice-clear clickable-icon',
+          attr: { type: 'button', 'aria-label': 'Clear selection' },
+        });
+        setIcon(clear, 'x');
+        setTooltip(clear, 'Clear selection');
+        clear.addEventListener('click', (event) => {
+          event.preventDefault();
+          event.stopPropagation();
+          apply('');
+        });
+        control.clear = clear;
+      }
     }
     for (const type of ['pointerdown', 'mousedown', 'dblclick', 'keydown'] as const) {
       control.frame.addEventListener(type, stop);
@@ -5346,6 +5364,9 @@ export class TextEditor extends Component {
     }
     if (list && !field.value) {
       select.selectedIndex = -1;
+    }
+    if (control.clear) {
+      control.clear.hidden = !field.value || locked;
     }
     select.disabled = locked;
     select.tabIndex = drawing ? -1 : 0;
@@ -5635,13 +5656,18 @@ export class TextEditor extends Component {
     if (this.autoWidth.has(field.name) && !field.ruled && turned === 0) {
       // Widen to the longest typed line, up to the page edge; wrap from there on.
       const [left, , right] = screenRectangle(viewportBox, widget.rect);
-      Object.assign(measure.style, { whiteSpace: 'pre', width: `${right - left}px` });
+      // At zero width, scrollWidth is the unwrapped text's own width (with padding), so
+      // text that already fits never widens the box.
+      const original = measure.style.width;
+      Object.assign(measure.style, { whiteSpace: 'pre', width: '0px' });
       const wanted = Math.min(measure.scrollWidth + 2, viewportBox.width - left);
-      Object.assign(measure.style, { whiteSpace: 'pre-wrap' });
       if (wanted > right - left + 0.5) {
         widened = wanted;
-        Object.assign(measure.style, { width: `${wanted}px` });
       }
+      Object.assign(measure.style, {
+        whiteSpace: 'pre-wrap',
+        width: widened === undefined ? original : `${widened}px`,
+      });
     }
     const height = Math.max(
       measure.scrollHeight + 1,

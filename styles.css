@@ -1207,6 +1207,27 @@ button.pfs-choice.is-round {
   cursor: pointer;
 }
 /* List boxes show their options in place, as the PDF draws them. */
+.pfs-choice-list {
+  position: relative;
+}
+.pfs-choice-clear.clickable-icon {
+  position: absolute;
+  top: 2px;
+  right: 14px;
+  width: 18px;
+  height: 18px;
+  padding: 2px;
+  background: var(--background-primary);
+  box-shadow: 0 0 0 1px var(--background-modifier-border);
+  border-radius: 50%;
+}
+.pfs-choice-clear svg {
+  width: 12px;
+  height: 12px;
+}
+.pfs-choice-clear[hidden] {
+  display: none;
+}
 .pfs-choice-list .pfs-choice-select {
   appearance: none;
   overflow-y: auto;

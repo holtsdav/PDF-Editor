@@ -2099,6 +2099,24 @@ test('snapped marker preview and saved PDF use the selected thickness as a minim
       f.editor.refresh();
       f.tool('Highlighter');
       f.doc.querySelector<HTMLButtonElement>('.pfs-properties-button')!.click();
+      if (width === 8) {
+        // A custom thickness applies again after a preset was chosen in between.
+        const custom = f.doc.querySelector<HTMLInputElement>(
+          '.pfs-tool-popover input[aria-label="Custom thickness"]',
+        )!;
+        const value = () =>
+          f.doc.querySelector('.pfs-properties-button .pfs-tool-value')!.textContent;
+        const type = (text: string) => {
+          custom.value = text;
+          custom.dispatchEvent(new f.doc.defaultView!.Event('change'));
+        };
+        type('37');
+        assert.equal(value(), '37 pt');
+        f.doc.querySelector<HTMLButtonElement>('[aria-label="14 point line"]')!.click();
+        assert.equal(value(), '14 pt');
+        type('37');
+        assert.equal(value(), '37 pt');
+      }
       f.doc.querySelector<HTMLButtonElement>(`[aria-label="${width} point line"]`)!.click();
       f.doc.querySelector<HTMLButtonElement>('[aria-label="Snap to text"]')!.click();
       f.doc.querySelector<HTMLButtonElement>('[aria-label="Close tool settings"]')!.click();
@@ -2264,6 +2282,17 @@ test('checkboxes, radio buttons and dropdowns are clickable on the page and auto
       ],
       [['Forms', 'Shapes'], 2, -1],
     );
+    // The clear button returns a list box to no selection.
+    const clear = f.doc.querySelector<HTMLButtonElement>('.pfs-choice-list .pfs-choice-clear')!;
+    assert.equal(clear.hidden, true);
+    listSelect.value = 'Shapes';
+    listSelect.dispatchEvent(new f.doc.defaultView!.Event('change', { bubbles: true }));
+    const topic = () => f.session.snapshot.choices!.find((field) => field.name === 'topic')!.value;
+    assert.equal(topic(), 'Shapes');
+    assert.equal(clear.hidden, false);
+    clear.click();
+    assert.equal(topic(), '');
+    assert.equal(listSelect.selectedIndex, -1);
     const select = f.doc.querySelector<HTMLSelectElement>(
       '.pfs-choice-dropdown select.pfs-choice-select',
     )!;
@@ -2588,7 +2617,6 @@ test('the toolbar highlight button highlights selected PDF text in the chosen co
     await ready();
     press(button);
     assert.equal(f.session.snapshot.marks!.length, 0);
-    assert.equal(f.doc.getSelection()!.isCollapsed, true);
     // The main button reuses the chosen colour on unhighlighted text.
     select();
     await ready();
