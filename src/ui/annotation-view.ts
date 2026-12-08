@@ -282,7 +282,7 @@ export class AnnotationView extends ItemView {
     if (!entries.length) {
       root.createDiv({
         cls: 'pfs-annotations-empty',
-        text: 'No highlights or comments yet. Select text in the PDF editor to highlight it.',
+        text: 'No highlights or comments yet. Select text in the PDF Editor to highlight it.',
       });
       return;
     }

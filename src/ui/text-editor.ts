@@ -1402,7 +1402,7 @@ export class TextEditor extends Component {
       return [{ kind: 'text', id: field }];
     }
     if (
-      target.instanceOf(this.native.element.ownerDocument.defaultView!.HTMLElement) &&
+      target instanceof this.native.element.ownerDocument.defaultView!.HTMLElement &&
       target.classList.contains('pdf-form-studio-shortcut-proxy')
     ) {
       return this.selectedObjects();
@@ -1410,7 +1410,7 @@ export class TextEditor extends Component {
     if (this.isTextTarget(target)) {
       // Settings inputs keep native keyboard editing/copy, even while their PDF object scope is active.
       if (
-        target.instanceOf(this.native.element.ownerDocument.defaultView!.Element) &&
+        target instanceof this.native.element.ownerDocument.defaultView!.Element &&
         this.ownsControl(target)
       ) {
         return [];
@@ -3580,7 +3580,7 @@ export class TextEditor extends Component {
         !entry ||
         !this.session ||
         !this.loaded ||
-        !target?.instanceOf(div.ownerDocument.defaultView!.Element)
+        !(target instanceof div.ownerDocument.defaultView!.Element)
       ) {
         return;
       }
@@ -4384,7 +4384,7 @@ export class TextEditor extends Component {
     if (
       target instanceof view.Element &&
       target.closest('input, textarea, select, [contenteditable="true"]') &&
-      !(target.instanceOf(view.HTMLInputElement) && target.readOnly)
+      !(target instanceof view.HTMLInputElement && target.readOnly)
     ) {
       return false;
     }
@@ -6003,7 +6003,7 @@ export class TextEditor extends Component {
             active &&
             (frame.contains(active) ||
               this.toolbar.contains(active) ||
-              (active?.instanceOf(doc.defaultView!.Element) && active.closest('.pfs-tool-popover')))
+              (active instanceof doc.defaultView!.Element && active.closest('.pfs-tool-popover')))
           )
         ) {
           this.endTextEditing();
@@ -6421,7 +6421,12 @@ export class TextEditor extends Component {
       if (!this.loaded) {
         return;
       }
+      if (this.session && (this.session.dirty || this.session.status !== 'saved')) {
+        throw new Error('Could not copy PDF because recent edits are not saved yet.');
+      }
       copyPdfFileToClipboard(this.app, this.native.file);
+      copiedObjects = undefined;
+      copiedImage = undefined;
       new Notice('Copied PDF to clipboard.');
       setIcon(this.copyPdfButton, 'check');
       const view = this.copyPdfButton.ownerDocument.defaultView;

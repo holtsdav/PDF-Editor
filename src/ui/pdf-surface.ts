@@ -28,6 +28,7 @@ interface PageEntry {
   native: NativePage;
   page?: PDFPageProxy;
   pagePromise?: Promise<PDFPageProxy>;
+  hasRealViewport?: boolean;
   viewBox?: Rect;
   baseRotation?: number;
   canvas: HTMLCanvasElement;
@@ -671,6 +672,7 @@ export class PdfSurface extends Component {
         const entry: PageEntry = {
           native: { div, viewport, number },
           page,
+          hasRealViewport: !!page,
           viewBox,
           baseRotation: rotation,
           canvas,
@@ -772,7 +774,9 @@ export class PdfSurface extends Component {
       const viewport = entryViewport(entry, scale, base.rotation);
       if (
         entry.version &&
+        (!entry.page || entry.hasRealViewport) &&
         entry.native.viewport.width === viewport.width &&
+        entry.native.viewport.height === viewport.height &&
         entry.native.viewport.rotation === viewport.rotation
       ) {
         continue;
@@ -784,6 +788,7 @@ export class PdfSurface extends Component {
       entry.rendering?.cancel();
       entry.textTask?.cancel();
       entry.native.viewport = viewport;
+      entry.hasRealViewport = !!entry.page;
       Object.assign(entry.native.div.style, {
         width: `${viewport.width}px`,
         height: `${viewport.height}px`,
@@ -1375,12 +1380,20 @@ export class PdfSurface extends Component {
       scale: entry.native.viewport.scale,
       rotation: entryRotation(entry, this.rotation),
     });
+    const estOrigin = entry.native.viewport.convertToPdfPoint(0, 0);
+    const realOrigin = real.convertToPdfPoint(0, 0);
     if (
       Math.abs(real.width - entry.native.viewport.width) > 0.5 ||
       Math.abs(real.height - entry.native.viewport.height) > 0.5 ||
-      real.rotation !== entry.native.viewport.rotation
+      real.rotation !== entry.native.viewport.rotation ||
+      Math.abs((realOrigin[0] ?? 0) - (estOrigin[0] ?? 0)) > 0.5 ||
+      Math.abs((realOrigin[1] ?? 0) - (estOrigin[1] ?? 0)) > 0.5
     ) {
+      entry.hasRealViewport = false;
       this.layout();
+    } else {
+      entry.native.viewport = real;
+      entry.hasRealViewport = true;
     }
     return page;
   }

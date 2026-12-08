@@ -1136,9 +1136,9 @@ test('another view starting an ink action cancels a pending group drag without c
     f.session.finishInkAction(false, owner);
     assert.deepEqual(text.widgets[0]!.rect, [80, 580, 180, 610]);
     assert.equal(f.session.snapshot.strokes.length, 1);
-    assert.equal(
+    assert.match(
       (f.doc.querySelector('.pdf-form-studio-box') as HTMLElement).style.translate,
-      '0px 0px',
+      /^0px(?: 0px)?$/,
     );
   } finally {
     f.dispose();
