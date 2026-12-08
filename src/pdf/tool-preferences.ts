@@ -161,3 +161,22 @@ export function loadToolPreferences(value: unknown): ToolPreferences {
   }
   return result;
 }
+
+/**
+ * Preferences from the plugin's saved data. Installs from before the native-viewer
+ * default (saved data without `openInEditor`) keep opening PDFs in the editor; new
+ * installs start in Obsidian's viewer.
+ */
+export function loadSavedPreferences(saved: unknown): ToolPreferences {
+  const stored =
+    saved && typeof saved === 'object' && 'preferences' in saved ? saved.preferences : null;
+  const result = loadToolPreferences(stored);
+  const chosen =
+    !!stored &&
+    typeof stored === 'object' &&
+    typeof (stored as Record<string, unknown>).openInEditor === 'boolean';
+  if (saved && typeof saved === 'object' && !chosen) {
+    result.openInEditor = true;
+  }
+  return result;
+}

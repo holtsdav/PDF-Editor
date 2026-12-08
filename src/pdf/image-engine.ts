@@ -13,6 +13,7 @@ import {
 import type { PDFDocument, PDFPage, PDFRef } from 'pdf-lib';
 import { decodePDFRawStream } from 'pdf-lib';
 import type { Rect } from './text-engine.ts';
+import { detachImage, pngFromImage } from './png-encode.ts';
 import {
   referencedObjects,
   pruneReplacedObjects,
@@ -22,8 +23,9 @@ import { pdfDate } from './mark-engine.ts';
 
 /**
  * Pasted pictures as standard /Stamp annotations whose appearance draws the image,
- * so every PDF reader shows them. PNG bytes are kept alongside (PFSData) so the
- * editor can show and copy the original; JPEG bytes are the image stream itself.
+ * so every PDF reader shows them. JPEG bytes are the image stream itself; a PNG is
+ * rebuilt from the image stream when needed. Files from earlier versions may still
+ * keep the original PNG alongside (PFSData), which is read when present.
  */
 export const IMAGE_PREFIX = 'pdf-form-studio-image-';
 export type ImageMime = 'image/png' | 'image/jpeg';
@@ -41,8 +43,10 @@ export interface PdfImage {
   locked?: true;
 }
 export interface StoredImage {
-  bytes: Uint8Array;
+  readonly bytes: Uint8Array;
   mime: ImageMime;
+  /** Pixel size of a picture rebuilt from a PDF image stream. */
+  size?: [number, number];
 }
 
 const store = new Map<string, StoredImage>();
@@ -127,17 +131,54 @@ export function imageSize(bytes: Uint8Array): [number, number] | undefined {
   return undefined;
 }
 
+function fnv(parts: Uint8Array[]): string {
+  let hash = 0x811c9dc5;
+  for (const bytes of parts) {
+    for (let i = 0; i < bytes.length; i++) {
+      hash = Math.imul(hash ^ bytes[i]!, 0x01000193);
+    }
+  }
+  return (hash >>> 0).toString(16);
+}
+
+/**
+ * A PNG stamp saved without its original bytes: keyed by its image streams and
+ * rebuilt as PNG only when it is shown, copied or saved again.
+ */
+function storeRebuiltImage(image: PDFRawStream): string | undefined {
+  const width = image.dict.lookupMaybe(PDFName.of('Width'), PDFNumber)?.asNumber();
+  const height = image.dict.lookupMaybe(PDFName.of('Height'), PDFNumber)?.asNumber();
+  const mask = image.dict.lookup(PDFName.of('SMask'));
+  if (!width || !height) {
+    return undefined;
+  }
+  const parts = [image.contents, ...(mask instanceof PDFRawStream ? [mask.contents] : [])];
+  const key = `pdf-${width}x${height}-${parts.reduce((n, p) => n + p.length, 0)}-${fnv(parts)}`;
+  if (!store.has(key)) {
+    const detached = detachImage(image);
+    let bytes: Uint8Array | undefined;
+    store.set(key, {
+      mime: 'image/png',
+      size: [width, height],
+      get bytes() {
+        bytes ??= pngFromImage(detached);
+        if (!bytes) {
+          throw new Error('This picture cannot be read from the PDF.');
+        }
+        return bytes;
+      },
+    });
+  }
+  return key;
+}
+
 /** Remember image bytes and return their content key. */
 export function storeImage(bytes: Uint8Array): string {
   const mime = imageMime(bytes);
   if (!mime) {
     throw new Error('Only PNG and JPEG pictures can be placed in a PDF.');
   }
-  let hash = 0x811c9dc5;
-  for (let i = 0; i < bytes.length; i++) {
-    hash = Math.imul(hash ^ bytes[i]!, 0x01000193);
-  }
-  const key = `${mime === 'image/png' ? 'png' : 'jpg'}-${bytes.length}-${(hash >>> 0).toString(16)}`;
+  const key = `${mime === 'image/png' ? 'png' : 'jpg'}-${bytes.length}-${fnv([bytes])}`;
   if (!store.has(key)) {
     store.set(key, { bytes: bytes.slice(), mime });
   }
@@ -190,13 +231,13 @@ function streamBytes(stream: PDFStream): Uint8Array {
     : decodePDFRawStream(stream as PDFRawStream).decode();
 }
 
-/** The original picture bytes of one of our stamps. */
-function originalBytes(dict: PDFDict): Uint8Array | undefined {
+/** Store key for the picture of one of our stamps. */
+function pictureSource(dict: PDFDict): string | undefined {
   const data = dict.lookup(PDFName.of('PFSData'));
   if (data instanceof PDFStream) {
-    return streamBytes(data);
+    return storeImage(streamBytes(data));
   }
-  // JPEG: the image XObject stream is the JPEG file.
+  // JPEG: the image XObject stream is the JPEG file; PNG: rebuilt from the stream.
   const ap = dict.lookup(PDFName.of('AP'));
   const normal = ap instanceof PDFDict ? ap.lookup(PDFName.of('N')) : undefined;
   const resources =
@@ -204,13 +245,12 @@ function originalBytes(dict: PDFDict): Uint8Array | undefined {
   const objects =
     resources instanceof PDFDict ? resources.lookup(PDFName.of('XObject')) : undefined;
   const image = objects instanceof PDFDict ? objects.lookup(PDFName.of('Im0')) : undefined;
-  if (
-    image instanceof PDFRawStream &&
-    image.dict.get(PDFName.of('Filter'))?.toString() === '/DCTDecode'
-  ) {
-    return image.contents;
+  if (!(image instanceof PDFRawStream)) {
+    return undefined;
   }
-  return undefined;
+  return image.dict.get(PDFName.of('Filter'))?.toString() === '/DCTDecode'
+    ? storeImage(image.contents)
+    : storeRebuiltImage(image);
 }
 
 export function readImages(pdf: PDFDocument): PdfImage[] {
@@ -227,10 +267,10 @@ export function readImages(pdf: PDFDocument): PdfImage[] {
         throw new Error('The PDF contains duplicate picture IDs.');
       }
       ids.add(id);
-      const bytes = originalBytes(dict);
+      const source = pictureSource(dict);
       const rect = dict.lookup(PDFName.of('Rect'));
       const box = rect instanceof PDFArray ? rect.asArray().map((_, i) => rect.lookup(i)) : [];
-      if (!bytes || box.length !== 4 || !box.every((value) => value instanceof PDFNumber)) {
+      if (!source || box.length !== 4 || !box.every((value) => value instanceof PDFNumber)) {
         throw new Error('Invalid picture in this PDF.');
       }
       const turn = dict.lookupMaybe(PDFName.of('PFSRotation'), PDFNumber)?.asNumber() ?? 0;
@@ -239,7 +279,7 @@ export function readImages(pdf: PDFDocument): PdfImage[] {
         page: index + 1,
         box: box.map((value) => (value as PDFNumber).asNumber()) as Rect,
         ...(turn ? { rotation: turn as QuarterTurn } : {}),
-        source: storeImage(bytes),
+        source,
         modified: text(dict, 'M') ?? pdfDate(new Date(0)),
         ...((dict.lookupMaybe(PDFName.of('F'), PDFNumber)?.asNumber() ?? 0) & 128
           ? { locked: true as const }
@@ -305,7 +345,7 @@ export async function writeImages(
     ]),
   );
   const written: { page: PDFPage; ref: PDFRef; id: string }[] = [];
-  const embedded = new Map<string, { image: PDFRef; data?: PDFRef }>();
+  const embedded = new Map<string, { image: PDFRef }>();
   for (const image of changed.values()) {
     if (deleted.has(image.id)) {
       continue;
@@ -315,19 +355,13 @@ export async function writeImages(
       throw new Error('The picture page no longer exists.');
     }
     validateImage(image, bounds(page));
-    const stored = store.get(image.source)!;
     let refs = embedded.get(image.source);
     if (!refs) {
       const cached = await encodedImage(image.source);
       const copy = PDFObjectCopier.for(cached.pdf.context, context).copy(
         cached.pdf.context.lookup(cached.ref)!,
       );
-      refs = {
-        image: context.register(copy),
-        ...(stored.mime === 'image/png'
-          ? { data: context.register(context.stream(stored.bytes, { Subtype: 'PFSImage' })) }
-          : {}),
-      };
+      refs = { image: context.register(copy) };
       embedded.set(image.source, refs);
     }
     const [x0, y0, x1, y1] = image.box;
@@ -359,9 +393,6 @@ export async function writeImages(
       PFSKind: 'Image',
       AP: { N: ap },
     });
-    if (refs.data) {
-      dict.set(PDFName.of('PFSData'), refs.data);
-    }
     if (image.rotation) {
       dict.set(PDFName.of('PFSRotation'), PDFNumber.of(image.rotation));
     }
@@ -387,10 +418,17 @@ export function verifyImages(
       continue;
     }
     const output = saved.get(image.id);
+    // A saved PNG is read back from its image stream under a new key: compare sizes.
+    const rebuilt = output && store.get(output.source)?.size;
+    const wanted = store.get(image.source);
+    const sameSize =
+      !!rebuilt &&
+      !!wanted &&
+      JSON.stringify(rebuilt) === JSON.stringify(wanted.size ?? imageSize(wanted.bytes));
     if (
       !output ||
       output.page !== image.page ||
-      output.source !== image.source ||
+      (output.source !== image.source && !sameSize) ||
       (output.rotation ?? 0) !== (image.rotation ?? 0) ||
       !!output.locked !== !!image.locked ||
       output.box.some((value, index) => Math.abs(value - image.box[index]!) > 0.01)

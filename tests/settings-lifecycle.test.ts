@@ -6,7 +6,7 @@ import { JSDOM } from 'jsdom';
 import type { PdfSettingsTab as SettingsTab } from '../src/ui/plugin-settings.ts';
 import type { App, Plugin } from 'obsidian';
 import type { VaultSessions } from '../src/pdf/vault-sessions.ts';
-import { loadToolPreferences } from '../src/pdf/tool-preferences.ts';
+import { loadSavedPreferences, loadToolPreferences } from '../src/pdf/tool-preferences.ts';
 
 const built = await build({
   entryPoints: ['src/ui/plugin-settings.ts'],
@@ -406,4 +406,9 @@ test('PDFs keep the native viewer by default and the editor default persists whe
   assert.equal(loadToolPreferences(null).openInEditor, false);
   assert.equal(loadToolPreferences({ openInEditor: true }).openInEditor, true);
   assert.equal(loadToolPreferences({ openInEditor: 'yes' }).openInEditor, false);
+  // New installs start in the native viewer; earlier installs keep the editor.
+  assert.equal(loadSavedPreferences(null).openInEditor, false);
+  assert.equal(loadSavedPreferences({ backups: {} }).openInEditor, true);
+  assert.equal(loadSavedPreferences({ preferences: { fontSize: 16 } }).openInEditor, true);
+  assert.equal(loadSavedPreferences({ preferences: { openInEditor: false } }).openInEditor, false);
 });

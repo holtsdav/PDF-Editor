@@ -2208,6 +2208,9 @@ test('checkboxes, radio buttons and dropdowns are clickable on the page and auto
   const dropdown = form.createDropdown('country');
   dropdown.addOptions(['Germany', 'Austria']);
   dropdown.addToPage(page, { x: 40, y: 600, width: 160, height: 20 });
+  const listBox = form.createOptionList('topic');
+  listBox.addOptions(['Forms', 'Shapes']);
+  listBox.addToPage(page, { x: 300, y: 560, width: 160, height: 60 });
   const locked = form.createCheckBox('locked');
   locked.addToPage(page, { x: 40, y: 550, width: 16, height: 16 });
   locked.enableReadOnly();
@@ -2246,7 +2249,21 @@ test('checkboxes, radio buttons and dropdowns are clickable on the page and auto
       ['true', 'false'],
     );
 
-    const select = f.doc.querySelector<HTMLSelectElement>('select.pfs-choice-select')!;
+    // A list box shows its options in place, with nothing chosen yet.
+    const listSelect = f.doc.querySelector<HTMLSelectElement>(
+      '.pfs-choice-list select.pfs-choice-select',
+    )!;
+    assert.deepEqual(
+      [
+        [...listSelect.options].map((option) => option.value),
+        listSelect.size,
+        listSelect.selectedIndex,
+      ],
+      [['Forms', 'Shapes'], 2, -1],
+    );
+    const select = f.doc.querySelector<HTMLSelectElement>(
+      '.pfs-choice-dropdown select.pfs-choice-select',
+    )!;
     assert.deepEqual(
       [...select.options].map((option) => option.value),
       ['', 'Germany', 'Austria'],

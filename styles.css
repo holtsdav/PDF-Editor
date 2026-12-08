@@ -665,6 +665,26 @@
 .pfs-assist-toggle[aria-checked='true'] .pfs-switch-track::after {
   transform: translateX(12px);
 }
+/* In a narrow note the tools scroll, but the save status and More options stay in view. */
+.pfs-tools-host .pdf-form-studio-status,
+.pfs-tools-host .pfs-more-button {
+  position: sticky;
+  z-index: 3;
+  background: var(--background-primary);
+}
+.pfs-tools-host .pfs-more-button {
+  right: 0;
+  /* Cover the gap before it and the toolbar's right padding behind it. */
+  box-shadow:
+    -4px 0 0 var(--background-primary),
+    10px 0 0 var(--background-primary);
+}
+.pfs-tools-host .pdf-form-studio-status {
+  right: 34px;
+  align-self: stretch;
+  padding-left: 6px;
+  box-shadow: -8px 0 8px -6px var(--background-primary);
+}
 .pfs-tools-host .pdf-form-studio-status {
   margin-left: auto;
   gap: 5px;
@@ -1184,6 +1204,20 @@ button.pfs-choice.is-round {
   color: #111;
   line-height: 1;
   cursor: pointer;
+}
+/* List boxes show their options in place, as the PDF draws them. */
+.pfs-choice-list .pfs-choice-select {
+  appearance: none;
+  overflow-y: auto;
+  padding: 0;
+  background-image: none;
+}
+.pfs-choice-list .pfs-choice-select option {
+  padding: 0.1em 0.2em;
+}
+.pfs-choice-list .pfs-choice-select option:checked {
+  background: var(--interactive-accent);
+  color: var(--text-on-accent);
 }
 .pfs-choice.is-locked {
   pointer-events: none;

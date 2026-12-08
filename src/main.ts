@@ -4,7 +4,7 @@ import { findNativePdfs, watchNativePdfs } from './compat/native-pdf';
 import { PdfSurface } from './ui/pdf-surface';
 import { VaultSessions } from './pdf/vault-sessions';
 import { isRecoveryPath, loadBackups } from './pdf/recovery';
-import { loadToolPreferences } from './pdf/tool-preferences';
+import { loadSavedPreferences, loadToolPreferences } from './pdf/tool-preferences';
 import { PdfSettingsTab } from './ui/plugin-settings';
 import { watchPdfImportCleanup } from './compat/pdf-import';
 import {
@@ -124,9 +124,7 @@ export default class PdfEditor extends Plugin {
         `${this.app.vault.configDir}/plugins/pdf-editor/recovery`,
       );
     }
-    if (saved && typeof saved === 'object' && 'preferences' in saved) {
-      this.preferences = loadToolPreferences(saved.preferences);
-    }
+    this.preferences = loadSavedPreferences(saved);
     this.sessions = new VaultSessions(
       this.app,
       { sans: fontBytes, serif: serifBytes, mono: monoBytes },

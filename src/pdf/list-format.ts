@@ -136,7 +136,11 @@ export function toggleList(edit: TextEdit, kind: ListKind): TextEdit {
   const lines = edit.value.split('\n');
   const [first, last] = lineRange(edit.value, edit.start, edit.end);
   const selected = lines.slice(first, last + 1).map(parse);
-  const remove = selected.every((line) => line.kind === kind || (!line.text && !line.kind));
+  // Remove only when the lines already are this kind of list (empty lines aside);
+  // an empty plain line starts a new list.
+  const remove =
+    selected.some((line) => line.kind === kind) &&
+    selected.every((line) => line.kind === kind || (!line.text && !line.kind));
   return editLines(edit, (line) => {
     if (remove) {
       line.kind = undefined;

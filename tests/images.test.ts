@@ -1,12 +1,32 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFile, writeFile } from 'node:fs/promises';
+import { inflateSync } from 'node:zlib';
 import { PDFDocument } from 'pdf-lib';
 import { getDocument } from 'pdfjs-dist/legacy/build/pdf.mjs';
 import { readTextPdf, renderTextPdf } from '../src/pdf/text-engine.ts';
 import { TextSession } from '../src/pdf/text-session.ts';
 import { imageSize, storedImage } from '../src/pdf/image-engine.ts';
 import { png } from './fixtures/pictures.ts';
+
+/** Header and decompressed rows of a PNG, to compare pictures by their pixels. */
+function pixels(bytes: Uint8Array): string {
+  const data = Buffer.from(bytes);
+  const idat: Buffer[] = [];
+  let header = '';
+  for (let at = 8; at < data.length;) {
+    const length = data.readUInt32BE(at);
+    const type = data.toString('latin1', at + 4, at + 8);
+    const body = data.subarray(at + 8, at + 8 + length);
+    if (type === 'IHDR') {
+      header = body.toString('hex');
+    } else if (type === 'IDAT') {
+      idat.push(body);
+    }
+    at += 12 + length;
+  }
+  return header + ':' + inflateSync(Buffer.concat(idat)).toString('hex');
+}
 
 const font = new Uint8Array(
   await readFile(new URL('../assets/fonts/NotoSans-Regular.ttf', import.meta.url)),
@@ -46,7 +66,9 @@ test('pasted PNG and JPEG pictures are saved as stamps other readers show', asyn
   await session.save();
   const saved = (await readTextPdf(bytes)).images!;
   assert.equal(saved.length, 2);
-  assert.deepEqual(storedImage(saved[0]!.source)!.bytes, png(), 'original PNG kept');
+  // PNGs are not stored twice: the picture is rebuilt from its image stream.
+  assert.equal(new TextDecoder('latin1').decode(bytes).includes('/PFSData'), false);
+  assert.equal(pixels(storedImage(saved[0]!.source)!.bytes), pixels(png()), 'same pixels');
   assert.deepEqual(storedImage(saved[1]!.source)!.bytes, jpeg, 'JPEG read from its stream');
   assert.deepEqual(
     [imageSize(png(30, 7)), imageSize(jpeg)],
@@ -67,6 +89,26 @@ test('pasted PNG and JPEG pictures are saved as stamps other readers show', asyn
   );
   await pdf.destroy();
   await writeFile(new URL('../tmp/images.pdf', import.meta.url), bytes);
+
+  // After reopening (a copy), the rebuilt PNG moves and saves again with the same pixels.
+  let copy = bytes.slice();
+  const reopened = await TextSession.open(
+    {
+      read: async () => copy.slice(),
+      write: async (value) => {
+        copy = value.slice();
+      },
+      backup: async () => '',
+    },
+    font,
+  );
+  const rebuilt = reopened.snapshot.images!.find((image) => image.id === picture.id)!;
+  assert.match(rebuilt.source, /^pdf-2x2-/);
+  reopened.updateImage(rebuilt.id, { box: [20, 20, 180, 180] });
+  await reopened.save();
+  const again = (await readTextPdf(copy)).images!.find((image) => image.id === picture.id)!;
+  assert.deepEqual(again.box, [20, 20, 180, 180]);
+  assert.equal(pixels(storedImage(again.source)!.bytes), pixels(png()));
 
   // Move and turn, lock, then unlock and delete; the image data is not duplicated.
   const size = bytes.length;

@@ -519,6 +519,7 @@ export class TextEditor extends Component {
     this.status.setAttribute('role', 'status');
     this.toolbar.append(this.status);
     const more = button(this.toolbar, 'More options', 'ellipsis', () => this.openMenu(more));
+    more.classList.add('pfs-more-button');
     this.message = doc.createElement('div');
     this.message.className = 'pdf-form-studio-message';
     this.message.setAttribute('role', 'status');
@@ -5203,7 +5204,9 @@ export class TextEditor extends Component {
       );
       return;
     }
-    const options = [{ value: '', label: '—' }, ...field.options];
+    // List boxes show their options like the PDF does; dropdowns offer an empty choice.
+    const list = field.kind === 'list';
+    const options = [...(list ? [] : [{ value: '', label: '—' }]), ...field.options];
     if (field.value && !field.options.some((option) => option.value === field.value)) {
       options.push({ value: field.value, label: field.value });
     }
@@ -5219,12 +5222,23 @@ export class TextEditor extends Component {
       );
       select.dataset.options = signature;
     }
+    if (list) {
+      select.size = Math.max(2, options.length);
+    }
     if (select.value !== field.value) {
       select.value = field.value;
     }
+    if (list && !field.value) {
+      select.selectedIndex = -1;
+    }
     select.disabled = locked;
     select.tabIndex = drawing ? -1 : 0;
-    const size = widget.fontSize ?? Math.min(12, (widget.rect[3] - widget.rect[1]) * 0.6);
+    const boxHeight = widget.rect[3] - widget.rect[1];
+    let size = widget.fontSize ?? Math.min(12, boxHeight * 0.6);
+    if (list) {
+      // Fit every option in the box when it can stay readable; otherwise it scrolls.
+      size = Math.min(size, boxHeight / (Math.max(1, options.length) * 1.6));
+    }
     select.style.fontSize = `${Math.max(6, size) * scale}px`;
   }
 

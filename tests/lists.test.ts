@@ -19,6 +19,11 @@ test('bullets and numbers toggle on the selected lines and keep the caret on the
   const caret = toggleList(at(value, 7), 'number');
   assert.equal(caret.value, 'Milk\n1. Eggs\nBread');
   assert.equal(caret.value.slice(0, caret.start), 'Milk\n1. Eg');
+  // An empty line (or an empty text box) starts a list with the caret after the marker.
+  const empty = toggleList(at(''), 'bullet');
+  assert.deepEqual([empty.value, empty.start], ['• ', 2]);
+  assert.equal(toggleList(at('Milk\n', 5), 'number').value, 'Milk\n1. ');
+  assert.equal(toggleList(empty, 'bullet').value, '');
 });
 
 test('indenting nests items, changes bullet style and numbers each level separately', () => {
