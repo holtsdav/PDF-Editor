@@ -2504,6 +2504,9 @@ export class TextEditor extends Component {
       this.register(() => modal.close());
       modal.open();
     });
+    item('exit', "Open in Obsidian's PDF viewer", 'book-open', () =>
+      commands?.executeCommandById('pdf-editor:toggle-pdf-editing'),
+    );
     const bounds = anchor.getBoundingClientRect();
     menu.showAtPosition({ x: bounds.left, y: bounds.bottom }, anchor.ownerDocument);
   }

@@ -10,7 +10,9 @@ Click an editable form field to type, or add your own text box. Adjust font, siz
 
 Use **Detect answer lines** to find places to type on worksheets. Longer answers can wrap across consecutive lines.
 
-Fill checkboxes, radio buttons, dropdowns and list boxes in PDF forms. Text boxes support bulleted and numbered lists: **Ctrl/Cmd + Shift + 8** or **7**, and **Tab** / **Shift + Tab** to indent.
+Checkboxes, radio buttons, dropdowns and list boxes in PDF forms can be filled in directly.
+
+Text boxes support bulleted and numbered lists with indentation: use the list buttons in the toolbar, **Ctrl/Cmd + Shift + 8** or **7**, and **Tab** / **Shift + Tab**.
 
 ### Draw and highlight
 
@@ -18,11 +20,13 @@ Fill checkboxes, radio buttons, dropdowns and list boxes in PDF forms. Text boxe
 
 Draw with the pen or highlighter, then select a mark to move or resize it. Hold **Shift** while dragging a corner to keep its proportions. Press **Escape** to cancel a drag.
 
-Select printed text to highlight, underline or strike it through, optionally with a comment. Press the button again to remove it. Add notes with the Note tool. The Shape tool draws rectangles, ellipses, lines and arrows. Paste a picture with **Ctrl/Cmd + V** or insert one from the toolbar. Highlights, notes, shapes and pictures are saved as standard PDF annotations that other PDF readers show, and highlights and notes made in other apps can be edited too.
+Select printed text and press the highlight button in the toolbar (or the bar next to the selection) to highlight it, optionally with a comment; pressing it again on highlighted text removes that part. Add notes anywhere with the Note tool. Highlights and notes are saved as standard PDF annotations, so other PDF readers show them, and highlights or notes made in other apps can be edited too. Underline or strike through selected text with the buttons next to the highlight button; pressing again removes it. These are standard underline and strikeout annotations too. The highlighter ribbon button or **Show highlights and comments** opens a sidebar listing them by page, and **Export highlights and comments to a note** writes them with page links to a note.
 
-**Show highlights and comments** opens a sidebar listing them by page. **Export highlights and comments to a note** writes them to a note with page links.
+Draw rectangles, ellipses (outline or filled), lines and arrows with the Shape tool; choose kind, color and width in its menu. Select a shape to move it, resize it from its handles, turn rectangles and ellipses with the round handle (**Shift** snaps to 15°), nudge it with the arrow keys or delete it. Shapes are saved as standard PDF annotations.
 
-Right-click an object, a group or an empty spot for cut, copy, paste, arrange, align, rotate, lock and color options. Tooltips show each tool's shortcut, and every tool is a command you can assign a hotkey.
+Paste an image with **Ctrl/Cmd + V**, for example a screenshot taken with your system's tool, or insert an image file from the toolbar. Images can be moved, resized in proportion (**Shift** for free resizing), turned in 90° steps, locked, copied and duplicated, and are saved as standard stamp annotations.
+
+Right-click shapes, images, highlights, notes, text boxes, drawings or an empty spot on the page for a menu with cut, copy, paste, duplicate, rotate, flip, bring to front or send to back, lock, colors, comments and delete. Right-click a group to align or distribute it. Tooltips show each tool's shortcut, and every tool and text markup action is also a command you can give a hotkey.
 
 Enable **Snap to text** in the highlighter options to follow printed text. When text is unavailable, highlighting falls back to freehand. Optional drawing assistance smooths strokes and snaps held lines and shapes.
 
@@ -31,6 +35,8 @@ Enable **Snap to text** in the highlighter options to follow printed text. When 
 <img src="assets/demos/embeds-and-popouts.gif" alt="Edit PDFs in notes and pop-out windows" width="480">
 
 Work in Reading view, Live Preview or a separate PDF window. Scrolling continues into the surrounding note when you reach the PDF's edge.
+
+PDFs open in Obsidian's own viewer by default, so viewer plugins such as PDF++ keep working. Switch editing on for a PDF with the pencil button in its tab header, the file menu or the command palette, or turn on **Open every PDF in PDF Editor** in the settings.
 
 Select printed text to copy it. Zoom with the viewer controls or **Cmd/Ctrl + wheel**, and use **Fit width** to reset; pages stay centred while zooming. The left and right arrow keys turn whole pages. Undo and redo are shared across views of the same PDF.
 
