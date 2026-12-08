@@ -23,9 +23,10 @@ import type { InkStroke } from './ink-engine.ts';
 import { defaultColor, isPrivateUse, validColor, validSpacing } from './text-format.ts';
 import type { FontFamily, PdfColor, PdfFonts, TextFormat } from './text-format.ts';
 import { referencedObjects, pruneReplacedObjects } from './object-references.ts';
-import { loadPdfDocument, pdfSaveOptions } from './pdf-load.ts';
+import { createYielder, displaySaveOptions, loadPdfDocument, pdfSaveOptions } from './pdf-load.ts';
 import { validRuledLayout } from './ruled-text.ts';
 import {
+  createPageLookup,
   editableChoiceWidgets,
   readChoices,
   replacedChoiceAppearances,
@@ -76,6 +77,8 @@ export interface TextField {
 }
 export interface TextSnapshot {
   pages: Rect[];
+  /** Intrinsic /Rotate angle (0, 90, 180, or 270) for each page. */
+  pageRotations?: number[];
   fields: TextField[];
   strokes: InkStroke[];
   /** Checkboxes, radio groups, dropdowns and list boxes. */
@@ -131,8 +134,20 @@ async function loadWritable(bytes: Uint8Array): Promise<PDFDocument> {
   if (acroForm?.has(PDFName.of('XFA'))) {
     throw new Error('XFA PDFs are read only in this version.');
   }
-  const pending = pdf.context.enumerateIndirectObjects().map(([, object]) => object);
-  const visited = new Set();
+  const byteRangeKey = PDFName.of('ByteRange');
+  const ftKey = PDFName.of('FT');
+  const typeKey = PDFName.of('Type');
+  const sigName = PDFName.of('Sig');
+  const pending: (PDFDict | PDFArray)[] = [];
+  for (const [, object] of pdf.context.enumerateIndirectObjects()) {
+    if (object instanceof PDFDict || object instanceof PDFArray) {
+      pending.push(object);
+    } else if (object instanceof PDFStream) {
+      pending.push(object.dict);
+    }
+  }
+  const visited = new Set<PDFDict | PDFArray>();
+  const maybeYield = createYielder();
   let visitedObjects = 0;
   while (pending.length) {
     const object = pending.pop()!;
@@ -140,22 +155,35 @@ async function loadWritable(bytes: Uint8Array): Promise<PDFDocument> {
       continue;
     }
     visited.add(object);
-    if (
-      object instanceof PDFDict &&
-      (object.has(PDFName.of('ByteRange')) ||
-        object.get(PDFName.of('FT'))?.toString() === '/Sig' ||
-        object.get(PDFName.of('Type'))?.toString() === '/Sig')
-    ) {
-      throw new Error('PDFs containing signature fields are read only in this version.');
-    }
     if (object instanceof PDFDict) {
-      pending.push(...object.values());
-    }
-    if (object instanceof PDFArray) {
-      pending.push(...object.asArray());
+      if (
+        object.has(byteRangeKey) ||
+        object.get(ftKey) === sigName ||
+        object.get(typeKey) === sigName
+      ) {
+        throw new Error('PDFs containing signature fields are read only in this version.');
+      }
+      for (const value of object.values()) {
+        if (value instanceof PDFDict || value instanceof PDFArray) {
+          pending.push(value);
+        } else if (value instanceof PDFStream) {
+          pending.push(value.dict);
+        }
+      }
+    } else {
+      for (const value of object.asArray()) {
+        if (value instanceof PDFDict || value instanceof PDFArray) {
+          pending.push(value);
+        } else if (value instanceof PDFStream) {
+          pending.push(value.dict);
+        }
+      }
     }
     if (++visitedObjects % 2000 === 0) {
-      await new Promise<void>((resolve) => window.setTimeout(resolve, 0));
+      const pause = maybeYield();
+      if (pause) {
+        await pause;
+      }
     }
   }
   validateTree(pdf, pdf.catalog.lookup(PDFName.of('Pages')), 'page');
@@ -408,10 +436,9 @@ function originalFont(pdf: PDFDocument, field: PDFTextField): string | undefined
   return undefined;
 }
 
-/** Read editable forms and owned formatting while retaining stable widget identities and authored appearances. */
-export async function readTextPdf(bytes: Uint8Array): Promise<TextSnapshot> {
-  const pdf = await loadWritable(bytes);
+function extractSnapshot(pdf: PDFDocument): TextSnapshot {
   const pages = pdf.getPages();
+  const pageLookup = createPageLookup(pdf);
   const fields: TextField[] = [];
   for (const field of pdf.getForm().getFields()) {
     if (!(field instanceof PDFTextField)) {
@@ -421,16 +448,8 @@ export async function readTextPdf(bytes: Uint8Array): Promise<TextSnapshot> {
     const owned = ownedText(field);
     const widgets: TextWidget[] = [];
     for (const widget of field.acroField.getWidgets()) {
-      const pageIndex = pages.findIndex((page) => {
-        if (widget.P()?.toString() === page.ref.toString()) {
-          return true;
-        }
-        const annotations = page.node.Annots();
-        return (
-          annotations?.asArray().some((ref) => pdf.context.lookup(ref) === widget.dict) ?? false
-        );
-      });
-      if (pageIndex < 0) {
+      const pageNumber = pageLookup.pageNumber(widget);
+      if (pageNumber < 1) {
         throw new Error(`Cannot locate the page for field ${field.getName()}.`);
       }
       const { x, y, width, height } = widget.getRectangle();
@@ -445,7 +464,7 @@ export async function readTextPdf(bytes: Uint8Array): Promise<TextSnapshot> {
         14;
       const color = defaultColor(widgetDa ?? da);
       widgets.push({
-        page: pageIndex + 1,
+        page: pageNumber,
         rect: [x, y, x + width, y + height],
         rotation: characteristics?.getRotation() ?? 0,
         ...(!owned
@@ -538,13 +557,31 @@ export async function readTextPdf(bytes: Uint8Array): Promise<TextSnapshot> {
       const box = page.getCropBox();
       return [box.x, box.y, box.x + box.width, box.y + box.height];
     }),
+    pageRotations: pages.map((page) => ((page.getRotation().angle % 360) + 360) % 360),
     fields,
     strokes: readInk(pdf),
-    choices: readChoices(pdf),
+    choices: readChoices(pdf, pageLookup),
     marks: readMarks(pdf),
     shapes: readShapes(pdf),
     images: readImages(pdf),
   };
+}
+
+/** Read editable forms and owned formatting while retaining stable widget identities and authored appearances. */
+export async function readTextPdf(bytes: Uint8Array): Promise<TextSnapshot> {
+  return extractSnapshot(await loadWritable(bytes));
+}
+
+/** Parse once and build both the editable snapshot and, when overlays were stripped, the display copy. */
+export async function openTextPdf(
+  bytes: Uint8Array,
+): Promise<{ snapshot: TextSnapshot; displayBytes?: Uint8Array }> {
+  const pdf = await loadWritable(bytes);
+  const snapshot = extractSnapshot(pdf);
+  if (!stripDisplayOverlays(pdf)) {
+    return { snapshot };
+  }
+  return { snapshot, displayBytes: await pdf.save(displaySaveOptions()) };
 }
 
 /** Always serializes the session seed plus its complete change set, preventing repeated font/field accumulation. */
@@ -1003,9 +1040,8 @@ export async function writeTextPdf(
   return (await writeTextPdfResult(seed, changes, fontBytes)).bytes;
 }
 
-/** Display copy only: keep foreign annotations and editable widgets; own ink is painted live. */
-export async function renderTextPdf(seed: Uint8Array): Promise<Uint8Array> {
-  const pdf = await loadWritable(seed);
+function stripDisplayOverlays(pdf: PDFDocument): boolean {
+  let stripped = false;
   // Text widgets are painted by the stable editable layer. Preserve other
   // controls and foreign annotations in the background, including checkboxes.
   const textWidgets = new Set(
@@ -1031,6 +1067,7 @@ export async function renderTextPdf(seed: Uint8Array): Promise<Uint8Array> {
       const dict = annotations.lookup(i);
       if (dict instanceof PDFDict && textWidgets.has(dict)) {
         annotations.remove(i);
+        stripped = true;
         continue;
       }
       if (
@@ -1041,13 +1078,29 @@ export async function renderTextPdf(seed: Uint8Array): Promise<Uint8Array> {
         readInkId(dict)?.startsWith('pdf-form-studio-ink-')
       ) {
         annotations.remove(i);
+        stripped = true;
       }
     }
   }
-  stripMarks(pdf);
-  stripShapes(pdf);
-  stripImages(pdf);
-  return pdf.save(pdfSaveOptions(pdf));
+  if (stripMarks(pdf)) {
+    stripped = true;
+  }
+  if (stripShapes(pdf)) {
+    stripped = true;
+  }
+  if (stripImages(pdf)) {
+    stripped = true;
+  }
+  return stripped;
+}
+
+/** Display copy only: keep foreign annotations and editable widgets; own ink is painted live. */
+export async function renderTextPdf(seed: Uint8Array): Promise<Uint8Array> {
+  const pdf = await loadWritable(seed);
+  if (!stripDisplayOverlays(pdf)) {
+    return seed.slice();
+  }
+  return pdf.save(displaySaveOptions());
 }
 function readInkId(dict: PDFDict): string | undefined {
   const value = dict.lookup(PDFName.of('NM'));

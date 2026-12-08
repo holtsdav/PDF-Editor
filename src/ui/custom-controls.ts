@@ -283,11 +283,53 @@ export function customSizeInput(
   slider.addEventListener('pointercancel', () => {
     cancel();
   });
+  const stepSize = (direction: -1 | 1): number => {
+    for (
+      let pos = sizeToSlider(current, options.range);
+      pos >= 0 && pos <= SLIDER_STEPS;
+      pos += direction
+    ) {
+      const candidate = sliderToSize(pos, options.range);
+      if (direction > 0 ? candidate > current : candidate < current) {
+        return candidate;
+      }
+    }
+    return direction > 0 ? options.range.max : options.range.min;
+  };
   slider.addEventListener('keydown', (event) => {
     if (event.key === 'Escape' && dragging) {
       event.preventDefault();
       event.stopPropagation();
       cancel();
+      return;
+    }
+    if (disabled) {
+      return;
+    }
+    let next: number | undefined;
+    if (event.key === 'ArrowRight' || event.key === 'ArrowUp') {
+      next = stepSize(1);
+    } else if (event.key === 'ArrowLeft' || event.key === 'ArrowDown') {
+      next = stepSize(-1);
+    } else if (event.key === 'Home') {
+      next = options.range.min;
+    } else if (event.key === 'End') {
+      next = options.range.max;
+    }
+    if (next === undefined) {
+      return;
+    }
+    event.preventDefault();
+    event.stopPropagation();
+    clearReleaseTimer();
+    if (next === current) {
+      return;
+    }
+    sync(next);
+    if (dragging) {
+      options.preview?.(next);
+    } else {
+      options.change(next);
     }
   });
 

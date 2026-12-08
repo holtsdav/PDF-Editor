@@ -458,8 +458,10 @@ export function verifyImages(
 }
 
 /** Display copy: our pictures are painted live by the editor. */
-export function stripImages(pdf: PDFDocument): void {
-  for (const entry of ownedEntries(pdf)) {
+export function stripImages(pdf: PDFDocument): boolean {
+  const entries = ownedEntries(pdf);
+  for (const entry of entries) {
     remove(entry.page, entry.dict);
   }
+  return entries.length > 0;
 }

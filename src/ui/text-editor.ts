@@ -278,6 +278,7 @@ export class TextEditor extends Component {
   private objectPasteAt = 0;
   private shapeMenu?: HTMLElement;
   private closeShapeMenuListeners?: () => void;
+  private cancelShapeMenuWidth?: () => boolean;
   private listGroup!: HTMLElement;
   private listInput?: { input: HTMLTextAreaElement; name: string };
   private highlightButton!: HTMLButtonElement;
@@ -5022,7 +5023,9 @@ export class TextEditor extends Component {
     };
     doc.addEventListener('pointerdown', outside, true);
     doc.addEventListener('keydown', key, true);
+    this.cancelShapeMenuWidth = () => widthControl.cancel();
     this.closeShapeMenuListeners = () => {
+      this.cancelShapeMenuWidth = undefined;
       widthControl.cancel();
       if (this.shapePreview) {
         this.shapePreview = undefined;
@@ -5036,6 +5039,7 @@ export class TextEditor extends Component {
   }
 
   private closeShapeMenu(): void {
+    this.cancelShapeMenuWidth = undefined;
     this.closeShapeMenuListeners?.();
     this.closeShapeMenuListeners = undefined;
     this.shapeMenu?.remove();
@@ -6448,6 +6452,7 @@ export class TextEditor extends Component {
   /** Discard transient previews and release every active gesture before blur, zoom or replacement. */
   cancelInteractions(): void {
     this.popover?.cancelScrub();
+    this.cancelShapeMenuWidth?.();
     this.selection?.cancel();
     for (const entry of this.layers.values()) {
       entry.cancelPlacement?.();

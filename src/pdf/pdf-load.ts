@@ -24,7 +24,37 @@ const MIN_INDEX_ENTRY_BYTES = 10;
 
 const classicSerialization = new WeakSet<PDFDocument>();
 const decoder = new TextDecoder('latin1');
-const yieldTick = () => new Promise<void>((resolve) => window.setTimeout(resolve, 0));
+const YIELD_BUDGET_MS = 12;
+
+function scheduleYield(): Promise<void> {
+  if (typeof MessageChannel === 'function') {
+    return new Promise<void>((resolve) => {
+      const channel = new MessageChannel();
+      channel.port1.onmessage = () => {
+        channel.port1.close();
+        channel.port2.close();
+        resolve();
+      };
+      channel.port2.postMessage(undefined);
+    });
+  }
+  return new Promise<void>((resolve) => window.setTimeout(resolve, 0));
+}
+
+/** Yield to the event loop only once at least `budgetMs` of CPU work has elapsed. */
+export function createYielder(budgetMs = YIELD_BUDGET_MS): () => Promise<void> | undefined {
+  let lastYield = performance.now();
+  return () => {
+    const now = performance.now();
+    if (now - lastYield < budgetMs) {
+      return undefined;
+    }
+    lastYield = now;
+    return scheduleYield().then(() => {
+      lastYield = performance.now();
+    });
+  };
+}
 
 type IndexEntry =
   | { kind: 'free'; generation: number }
@@ -236,7 +266,7 @@ function sliceVerifiedStreamWithEnd(
   if (afterObj < 0 || !isTopLevelPdfBoundary(bytes, afterObj)) {
     return undefined;
   }
-  return { contents: bytes.slice(dataStart, dataStart + length), endPos: afterData + 9 };
+  return { contents: bytes.subarray(dataStart, dataStart + length), endPos: afterData + 9 };
 }
 
 function sliceVerifiedStream(
@@ -2144,6 +2174,7 @@ async function loadIndexedObjects(
     safeAnchor: header.offset,
   };
   let processed = 0;
+  const maybeYield = createYielder();
 
   const deferredStreams: {
     number: number;
@@ -2155,7 +2186,10 @@ async function loadIndexedObjects(
 
   for (const [number, entry] of uncompressed) {
     if (processed > 0 && processed % 100 === 0) {
-      await yieldTick();
+      const pause = maybeYield();
+      if (pause) {
+        await pause;
+      }
     }
     processed++;
     // Some writers mark unused slots as in use at byte zero. Keep the newest entry
@@ -2395,7 +2429,10 @@ async function loadIndexedObjects(
 
       for (const { number, index: slotIndex } of members) {
         if (processed > 0 && processed % 100 === 0) {
-          await yieldTick();
+          const pause = maybeYield();
+          if (pause) {
+            await pause;
+          }
         }
         processed++;
         const slot = memberEntries[slotIndex];
@@ -2535,11 +2572,15 @@ async function collectLaterLengthCandidates(
     list.push({ offset, value });
   };
   let lastYield = startOffset;
+  const maybeYield = createYielder();
   const limit = bytes.length - 3;
   for (let i = Math.max(1, startOffset); i <= limit; i++) {
     if (i - lastYield >= 262_144) {
       lastYield = i;
-      await yieldTick();
+      const pause = maybeYield();
+      if (pause) {
+        await pause;
+      }
     }
     if (
       bytes[i] !== 111 ||
@@ -2633,6 +2674,7 @@ async function loadRepairDocument(bytes: Uint8Array, repairAfter = -1): Promise<
   }
 
   const knownStreamEnds = new Map<number, number>();
+  const maybeYield = createYielder();
   const refKey = (number: number, generation: number) => `${number}:${generation}`;
   const isObjStmDict = (dict: PDFDict): boolean => {
     try {
@@ -2734,7 +2776,10 @@ async function loadRepairDocument(bytes: Uint8Array, repairAfter = -1): Promise<
       if (atBoundary && matchesAscii(bytes, pos, 'xref') && isPdfTokenBoundary(bytes[pos + 4])) {
         hasSeenAnyObject = true;
         if (processed > 0 && processed % 100 === 0) {
-          await yieldTick();
+          const pause = maybeYield();
+          if (pause) {
+            await pause;
+          }
         }
         processed++;
         classicOffset = pos;
@@ -2782,7 +2827,10 @@ async function loadRepairDocument(bytes: Uint8Array, repairAfter = -1): Promise<
       if (atBoundary && matchesAscii(bytes, pos, 'trailer') && isPdfTokenBoundary(bytes[pos + 7])) {
         hasSeenAnyObject = true;
         if (processed > 0 && processed % 100 === 0) {
-          await yieldTick();
+          const pause = maybeYield();
+          if (pause) {
+            await pause;
+          }
         }
         processed++;
         const trailerOffset = pos;
@@ -2851,7 +2899,10 @@ async function loadRepairDocument(bytes: Uint8Array, repairAfter = -1): Promise<
       if (objHeader) {
         hasSeenAnyObject = true;
         if (processed > 0 && processed % 100 === 0) {
-          await yieldTick();
+          const pause = maybeYield();
+          if (pause) {
+            await pause;
+          }
         }
         processed++;
         const objOffset = pos;
@@ -3210,7 +3261,10 @@ async function loadRepairDocument(bytes: Uint8Array, repairAfter = -1): Promise<
         }
         for (let slotIndex = 0; slotIndex < memberEntries.length; slotIndex++) {
           if (slotIndex > 0 && slotIndex % 200 === 0) {
-            await yieldTick();
+            const pause = maybeYield();
+            if (pause) {
+              await pause;
+            }
           }
           const slot = memberEntries[slotIndex]!;
           if (slot.number < 1 || slot.number >= MAX_OBJECT_COUNT) {
@@ -3566,6 +3620,16 @@ export async function loadPdfDocument(bytes: Uint8Array): Promise<PDFDocument> {
 export function pdfSaveOptions(pdf: PDFDocument): SaveOptions {
   return {
     updateFieldAppearances: false,
+    objectsPerTick: 2000,
     ...(classicSerialization.has(pdf) ? { useObjectStreams: false } : {}),
+  };
+}
+
+/** Ephemeral display copy handed to PDF.js: skip object-stream compression and 50-object timer ticks. */
+export function displaySaveOptions(): SaveOptions {
+  return {
+    updateFieldAppearances: false,
+    useObjectStreams: false,
+    objectsPerTick: Infinity,
   };
 }

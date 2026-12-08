@@ -403,7 +403,7 @@ export class ToolPopover extends Component {
       }
       const buttons = [
         ...el.querySelectorAll<HTMLElement>('button:not(:disabled), input:not(:disabled)'),
-      ];
+      ].filter((item) => !item.hidden && !item.closest('[hidden]'));
       const index = buttons.indexOf(doc.activeElement as HTMLElement);
       if (doc.activeElement?.tagName === 'INPUT' && event.key !== 'Tab') {
         return;

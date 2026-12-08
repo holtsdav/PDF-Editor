@@ -3378,3 +3378,67 @@ test('the group menu aligns and distributes objects and puts Delete last, as a w
     f.dispose();
   }
 });
+
+test('custom size sliders advance on arrow keys, skip hidden edits on Tab, and release shape gestures on blur', async () => {
+  const f = await fixture();
+  try {
+    // Text popover: ArrowRight from 14 pt advances cleanly; Tab skips hidden .pfs-size-edit.
+    const box = f.session.add(1, [80, 580, 240, 620], 14, true);
+    f.session.setValue(box.name, 'Hello');
+    f.editor.refresh();
+    f.doc.querySelector<HTMLElement>('.pdf-form-studio-box')!.focus();
+    f.doc.querySelector<HTMLButtonElement>('.pfs-properties-button')!.click();
+    const popover = f.doc.querySelector<HTMLElement>('.pfs-tool-popover')!;
+    const textSlider = popover.querySelector<HTMLInputElement>('.pfs-size-slider')!;
+    const hiddenEdit = popover.querySelector<HTMLInputElement>('.pfs-size-edit')!;
+    assert.equal(hiddenEdit.hidden, true);
+    textSlider.focus();
+    textSlider.dispatchEvent(f.key('ArrowRight'));
+    assert.equal(f.session.snapshot.fields[0]!.fontSize, 14.5);
+    textSlider.dispatchEvent(f.key('ArrowLeft'));
+    assert.equal(f.session.snapshot.fields[0]!.fontSize, 14);
+    textSlider.dispatchEvent(f.key('Tab'));
+    assert.notEqual(f.doc.activeElement, textSlider, 'Tab must advance past the slider');
+    assert.notEqual(f.doc.activeElement, hiddenEdit, 'Tab must skip the hidden edit input');
+    popover.querySelector<HTMLButtonElement>('[aria-label="Close tool settings"]')!.click();
+
+    // Shape menu thickness slider: ArrowRight from 2 pt advances cleanly, and blur releases an active drag gesture.
+    const shape = f.session.addShape({
+      page: 1,
+      kind: 'rectangle',
+      box: [200, 500, 320, 580],
+      color: [0, 0, 0],
+      width: 2,
+    });
+    f.editor.refresh();
+    const shapeEl = f.doc.querySelector<HTMLElement>(
+      `[data-shape-id="${shape.id}"] .pfs-shape-hit`,
+    )!;
+    f.pointer(shapeEl, 'pointerdown', 260, 260);
+    f.pointer(f.doc.body, 'pointerup', 260, 260);
+    f.tool('Shape options');
+    const shapeMenu = f.doc.querySelector<HTMLElement>('.pfs-shape-menu')!;
+    const widthSlider = shapeMenu.querySelector<HTMLInputElement>('.pfs-size-slider')!;
+    widthSlider.focus();
+    widthSlider.dispatchEvent(f.key('ArrowRight'));
+    assert.equal(f.session.snapshot.shapes![0]!.width, 2.1);
+    widthSlider.dispatchEvent(f.key('ArrowLeft'));
+    assert.equal(f.session.snapshot.shapes![0]!.width, 2);
+
+    // Start dragging the shape thickness slider, then interrupt via window blur without pointerup.
+    widthSlider.value = '600';
+    widthSlider.dispatchEvent(new f.doc.defaultView!.Event('input', { bubbles: true }));
+    f.doc.defaultView!.dispatchEvent(new f.doc.defaultView!.Event('blur'));
+    assert.equal(f.session.snapshot.shapes![0]!.width, 2);
+    f.session.setValue(box.name, 'Autosave unlocked');
+    await Promise.race([
+      f.session.saveWhenIdle(),
+      pause(1000).then(() => {
+        throw new Error('Cancelled shape thickness drag blocked autosave');
+      }),
+    ]);
+    assert.equal(f.session.status, 'saved');
+  } finally {
+    f.dispose();
+  }
+});

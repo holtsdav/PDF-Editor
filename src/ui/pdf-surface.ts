@@ -7,7 +7,7 @@ import type {
   RenderTask,
   TextLayer,
 } from 'pdfjs-dist';
-import type { NativePage, NativePdf, EditorSurface } from '../compat/native-pdf';
+import type { NativePage, NativePdf, EditorSurface, PageViewport } from '../compat/native-pdf';
 import type { TextSession } from '../pdf/text-session';
 import type { VaultSessions } from '../pdf/vault-sessions';
 import { TextEditor } from './text-editor';
@@ -26,7 +26,10 @@ import type { TextField } from '../pdf/text-engine';
 
 interface PageEntry {
   native: NativePage;
-  page: PDFPageProxy;
+  page?: PDFPageProxy;
+  pagePromise?: Promise<PDFPageProxy>;
+  viewBox?: Rect;
+  baseRotation?: number;
   canvas: HTMLCanvasElement;
   text: HTMLElement;
   links: HTMLElement;
@@ -49,6 +52,67 @@ interface LineScan {
 type Library = typeof import('pdfjs-dist');
 const FLOAT_EXIT_MS = 110;
 const FLOAT_SCROLL_BUFFER = 6;
+
+function normalizeRotation(angle: number): number {
+  return ((angle % 360) + 360) % 360;
+}
+
+function createPageViewport(viewBox: Rect, scale: number, rotation: number): PageViewport {
+  const [x0, y0, x1, y1] = viewBox;
+  const norm = normalizeRotation(rotation);
+  const w = x1 - x0;
+  const h = y1 - y0;
+  const swapped = norm === 90 || norm === 270;
+  const width = (swapped ? h : w) * scale;
+  const height = (swapped ? w : h) * scale;
+  const toViewport = (px: number, py: number): [number, number] => {
+    if (norm === 90) {
+      return [(py - y0) * scale, (px - x0) * scale];
+    }
+    if (norm === 180) {
+      return [(x1 - px) * scale, (py - y0) * scale];
+    }
+    if (norm === 270) {
+      return [(y1 - py) * scale, (x1 - px) * scale];
+    }
+    return [(px - x0) * scale, (y1 - py) * scale];
+  };
+  return {
+    scale,
+    rotation: norm,
+    width,
+    height,
+    convertToPdfPoint(x: number, y: number): number[] {
+      if (norm === 90) {
+        return [x0 + y / scale, y0 + x / scale];
+      }
+      if (norm === 180) {
+        return [x1 - x / scale, y0 + y / scale];
+      }
+      if (norm === 270) {
+        return [x1 - y / scale, y1 - x / scale];
+      }
+      return [x0 + x / scale, y1 - y / scale];
+    },
+    convertToViewportRectangle(rect: number[]): number[] {
+      const [ax, ay] = toViewport(rect[0]!, rect[1]!);
+      const [bx, by] = toViewport(rect[2]!, rect[3]!);
+      return [ax, ay, bx, by];
+    },
+  };
+}
+
+function entryRotation(entry: PageEntry, extra: number): number {
+  const base = entry.page ? entry.page.rotate : (entry.baseRotation ?? 0);
+  return normalizeRotation(base + extra);
+}
+
+function entryViewport(entry: PageEntry, scale: number, rotation: number): PageViewport {
+  if (entry.page) {
+    return entry.page.getViewport({ scale, rotation });
+  }
+  return createPageViewport(entry.viewBox ?? [0, 0, 612, 792], scale, rotation);
+}
 
 /** Owns the visible page lifecycle. Native reloads never replace this surface. */
 /** Stack width that allows anchored zooming beyond page edges, or undefined to centre pages. */
@@ -560,12 +624,32 @@ export class PdfSurface extends Component {
       }
       const entries: PageEntry[] = [];
       const fragment = this.root.ownerDocument.win.createFragment();
-      // Only page metadata is loaded here. Canvas/text rendering is limited to the viewport.
-      for (let number = 1; number <= pdf.numPages; number++) {
-        const page = await pdf.getPage(number);
+      const snapshotPages = this.session!.snapshot.pages;
+      const snapshotRotations = this.session!.snapshot.pageRotations;
+      const canDefer = snapshotPages.length === pdf.numPages;
+      const eagerPages = new Map<number, PDFPageProxy>();
+      if (canDefer) {
+        const initial = Math.max(
+          1,
+          Math.min(pdf.numPages, this.native.initialPage ?? this.currentPage),
+        );
+        const eagerNumbers = initial === 1 ? [1] : [1, initial];
+        const loaded = await Promise.all(
+          eagerNumbers.map(async (number) => [number, await pdf.getPage(number)] as const),
+        );
         if (this.closed || generation !== this.generation) {
           return;
         }
+        for (const [number, page] of loaded) {
+          eagerPages.set(number, page);
+        }
+      }
+      const createShell = (
+        number: number,
+        page: PDFPageProxy | undefined,
+        viewBox?: Rect,
+        baseRotation?: number,
+      ): PageEntry => {
         const div = this.root.ownerDocument.win.createDiv();
         div.className = 'pfs-page';
         labelOverlay(div, `Page ${number}`);
@@ -580,10 +664,15 @@ export class PdfSurface extends Component {
           }
         });
         const links = div.createDiv({ cls: 'pfs-links' });
-        const viewport = page.getViewport({ scale: 1 });
+        const rotation = page ? page.rotate : normalizeRotation(baseRotation ?? 0);
+        const viewport = page
+          ? page.getViewport({ scale: 1 })
+          : createPageViewport(viewBox ?? [0, 0, 612, 792], 1, rotation);
         const entry: PageEntry = {
           native: { div, viewport, number },
           page,
+          viewBox,
+          baseRotation: rotation,
           canvas,
           text,
           links,
@@ -596,15 +685,37 @@ export class PdfSurface extends Component {
           this.closed || entry.released || entry.textReady !== entry.version
             ? []
             : (entry.textWords ??= measureTextWords(entry.text, entry.native));
-        entries.push(entry);
-        fragment.append(div);
-        if (number % 16 === 0 && number < pdf.numPages) {
-          this.message.textContent = `Preparing PDF pages ${number} of ${pdf.numPages}…`;
-          await new Promise<void>((resolve) =>
-            this.root.ownerDocument.defaultView!.setTimeout(resolve, 0),
+        return entry;
+      };
+      if (canDefer) {
+        // Populate all page shells immediately from snapshot metadata; individual PDF.js
+        // pages load lazily on first paint, search, or line scan.
+        for (let number = 1; number <= pdf.numPages; number++) {
+          const entry = createShell(
+            number,
+            eagerPages.get(number),
+            snapshotPages[number - 1],
+            snapshotRotations?.[number - 1],
+          );
+          entries.push(entry);
+          fragment.append(entry.native.div);
+        }
+      } else {
+        for (let start = 1; start <= pdf.numPages; start += 16) {
+          const end = Math.min(pdf.numPages, start + 15);
+          const batch = await Promise.all(
+            Array.from({ length: end - start + 1 }, (_, offset) => pdf.getPage(start + offset)),
           );
           if (this.closed || generation !== this.generation) {
             return;
+          }
+          batch.forEach((page, offset) => {
+            const entry = createShell(start + offset, page);
+            entries.push(entry);
+            fragment.append(entry.native.div);
+          });
+          if (end < pdf.numPages) {
+            this.message.textContent = `Preparing PDF pages ${end} of ${pdf.numPages}…`;
           }
         }
       }
@@ -644,8 +755,8 @@ export class PdfSurface extends Component {
       : 0;
     const width = Math.max(120, this.scroller.clientWidth - 32);
     if (this.native.element.matches('.pdf-embed') && !this.native.embedHeight) {
-      const first = this.entries[0]!.page;
-      const page = first.getViewport({ scale: 1, rotation: (first.rotate + this.rotation) % 360 });
+      const first = this.entries[0]!;
+      const page = entryViewport(first, 1, entryRotation(first, this.rotation));
       // Let the note scroll past a complete page. Zooming inside the preview
       // must not keep growing the note, and explicit #height remains respected.
       const pageHeight = page.height * Math.min(2, width / page.width);
@@ -655,12 +766,10 @@ export class PdfSurface extends Component {
     }
     let changed = false;
     for (const entry of this.entries) {
-      const base = entry.page.getViewport({
-        scale: 1,
-        rotation: (entry.page.rotate + this.rotation) % 360,
-      });
+      const rotation = entryRotation(entry, this.rotation);
+      const base = entryViewport(entry, 1, rotation);
       const scale = this.scale === 'width' ? Math.min(2, width / base.width) : this.scale;
-      const viewport = entry.page.getViewport({ scale, rotation: base.rotation });
+      const viewport = entryViewport(entry, scale, base.rotation);
       if (
         entry.version &&
         entry.native.viewport.width === viewport.width &&
@@ -1237,7 +1346,43 @@ export class PdfSurface extends Component {
     entry.text.replaceChildren();
     entry.links.replaceChildren();
     this.paintedEntries.delete(entry);
-    entry.page.cleanup();
+    entry.page?.cleanup();
+  }
+  /** Load the PDF.js page proxy on demand and reconcile layout if its real viewport differs. */
+  private async ensurePage(entry: PageEntry): Promise<PDFPageProxy | undefined> {
+    if (entry.page) {
+      return entry.page;
+    }
+    const pdf = this.pdf;
+    const generation = this.generation;
+    if (!pdf || this.closed) {
+      return undefined;
+    }
+    const pending = (entry.pagePromise ??= pdf.getPage(entry.native.number));
+    let page: PDFPageProxy;
+    try {
+      page = await pending;
+    } finally {
+      if (entry.pagePromise === pending) {
+        entry.pagePromise = undefined;
+      }
+    }
+    if (this.closed || this.pdf !== pdf || this.generation !== generation) {
+      return undefined;
+    }
+    entry.page = page;
+    const real = page.getViewport({
+      scale: entry.native.viewport.scale,
+      rotation: entryRotation(entry, this.rotation),
+    });
+    if (
+      Math.abs(real.width - entry.native.viewport.width) > 0.5 ||
+      Math.abs(real.height - entry.native.viewport.height) > 0.5 ||
+      real.rotation !== entry.native.viewport.rotation
+    ) {
+      this.layout();
+    }
+    return page;
   }
   /** Apply the same fixed prefetch margin when admitting work and checking asynchronous render results. */
   private nearViewport(entry: PageEntry): boolean {
@@ -1252,8 +1397,21 @@ export class PdfSurface extends Component {
   }
   /** Swap a completed raster once, then render cancellable text and links without a second full-size bitmap copy. */
   private async paint(entry: PageEntry, version: number): Promise<void> {
+    let page = entry.page;
+    if (!page) {
+      page = await this.ensurePage(entry);
+      if (
+        !page ||
+        this.closed ||
+        version !== entry.version ||
+        !entry.native.div.isConnected ||
+        !this.nearViewport(entry)
+      ) {
+        return;
+      }
+    }
     const doc = this.root.ownerDocument;
-    const viewport = entry.page.getViewport({
+    const viewport = page.getViewport({
       scale: entry.native.viewport.scale,
       rotation: entry.native.viewport.rotation,
     });
@@ -1271,7 +1429,7 @@ export class PdfSurface extends Component {
     let committed = false;
     this.activeRender = entry;
     try {
-      const task = (entry.rendering = entry.page.render({
+      const task = (entry.rendering = page.render({
         canvasContext: canvas.getContext('2d')!,
         viewport,
         annotationMode: 1,
@@ -1306,7 +1464,7 @@ export class PdfSurface extends Component {
       entry.textTask = new this.library!.TextLayer({
         container: entry.text,
         viewport,
-        textContentSource: entry.page.streamTextContent(),
+        textContentSource: page.streamTextContent(),
       });
       await entry.textTask.render();
       if (
@@ -1322,7 +1480,7 @@ export class PdfSurface extends Component {
       entry.textReady = version;
       this.highlight(entry);
       entry.links.replaceChildren();
-      const annotations = await entry.page.getAnnotations();
+      const annotations = await page.getAnnotations();
       if (
         this.closed ||
         version !== entry.version ||
@@ -1376,7 +1534,7 @@ export class PdfSurface extends Component {
         this.activeRender = undefined;
       }
       if (!this.closed && !this.nearViewport(entry)) {
-        entry.page.cleanup();
+        page.cleanup();
       }
     }
   }
@@ -1519,11 +1677,15 @@ export class PdfSurface extends Component {
     return !this.closed && this.lineScan === scan && scan.generation === this.generation;
   }
   private async detectPageLines(entry: PageEntry, scan: LineScan): Promise<Rect[]> {
+    const page = entry.page ?? (await this.ensurePage(entry));
+    if (!page || !this.scanCurrent(scan)) {
+      return [];
+    }
     // Only one bounded raster exists at a time, including for offscreen pages.
     // Canonical geometry keeps suggestions independent of zoom and quarter turns.
-    const base = entry.page.getViewport({ scale: 1, rotation: 0 });
+    const base = page.getViewport({ scale: 1, rotation: 0 });
     const scale = Math.min(1.5, Math.sqrt(1_900_000 / (base.width * base.height)));
-    const viewport = entry.page.getViewport({ scale, rotation: 0 });
+    const viewport = page.getViewport({ scale, rotation: 0 });
     const canvas = this.root.ownerDocument.win.createEl('canvas');
     canvas.width = Math.ceil(viewport.width);
     canvas.height = Math.ceil(viewport.height);
@@ -1532,7 +1694,7 @@ export class PdfSurface extends Component {
       if (!context) {
         throw new Error('Cannot render the PDF for answer-line detection.');
       }
-      const task = (scan.task = entry.page.render({
+      const task = (scan.task = page.render({
         canvasContext: context,
         viewport,
         annotationMode: 0,
@@ -1546,9 +1708,9 @@ export class PdfSurface extends Component {
         base.width,
         base.height,
       );
-      if (this.library && entry.page.getOperatorList) {
+      if (this.library && page.getOperatorList) {
         try {
-          const operators = await entry.page.getOperatorList({ annotationMode: 0 });
+          const operators = await page.getOperatorList({ annotationMode: 0 });
           if (!this.scanCurrent(scan)) {
             return [];
           }
@@ -1732,9 +1894,16 @@ export class PdfSurface extends Component {
     }
     const matches: number[] = [];
     for (const entry of this.entries) {
-      const content = await entry.page.getTextContent();
+      const page = entry.page ?? (await this.ensurePage(entry));
+      if (!page || this.closed || generation !== this.searchGeneration) {
+        return;
+      }
+      const content = await page.getTextContent();
       if (this.closed || generation !== this.searchGeneration) {
         return;
+      }
+      if (!this.nearViewport(entry)) {
+        page.cleanup();
       }
       if (
         content.items

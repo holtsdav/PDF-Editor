@@ -1,10 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
-import { PDFDocument } from 'pdf-lib';
+import { PDFDocument, PDFName } from 'pdf-lib';
 import { TextSession } from '../src/pdf/text-session.ts';
 import type { PdfDraft, PdfStore } from '../src/pdf/text-session.ts';
-import { readTextPdf } from '../src/pdf/text-engine.ts';
+import { openTextPdf, readTextPdf } from '../src/pdf/text-engine.ts';
 
 const font = new Uint8Array(
   await readFile(new URL('../assets/fonts/NotoSans-Regular.ttf', import.meta.url)),
@@ -201,4 +201,55 @@ test('new text box arguments are validated before mutating the session', async (
   assert.throws(() => session.add(1, [20, 20, 200, 60], 14, true, 45));
   assert.equal(session.dirty, false);
   assert.equal(session.snapshot.fields.length, 1);
+});
+
+test('openTextPdf skips display re-serialization on unedited PDFs, strips overlays once, and reload refreshes cached renderBytes', async () => {
+  const plain = await PDFDocument.create();
+  plain.addPage([600, 800]);
+  plain.addPage([400, 600]);
+  const plainBytes = await plain.save();
+  const openedPlain = await openTextPdf(plainBytes);
+  assert.equal(openedPlain.displayBytes, undefined);
+  assert.deepEqual(openedPlain.snapshot.pageRotations, [0, 0]);
+
+  const formPdf = await PDFDocument.create();
+  formPdf.addPage([600, 800]);
+  const page2 = formPdf.addPage([600, 800]);
+  const field = formPdf.getForm().createTextField('NoPField');
+  field.setText('Page 2 value');
+  field.addToPage(page2, { x: 40, y: 700, width: 160, height: 24 });
+  // Remove /P from widget dict so O(1) lookup must resolve via page /Annots.
+  field.acroField.getWidgets()[0]!.dict.delete(PDFName.of('P'));
+  const formBytes = await formPdf.save();
+
+  const openedForm = await openTextPdf(formBytes);
+  assert(openedForm.displayBytes, 'editable widget should produce a stripped display copy');
+  assert.equal(openedForm.snapshot.fields[0]!.widgets[0]!.page, 2);
+  // Display copy omits the editable widget annotation on page 2.
+  const strippedDoc = await PDFDocument.load(openedForm.displayBytes);
+  assert.equal(strippedDoc.getPages()[1]!.node.Annots()?.size() ?? 0, 0);
+
+  // Session caches renderBytes on open and refreshes it across reload/restore.
+  let current = plainBytes;
+  const session = await TextSession.open(
+    {
+      read: async () => current.slice(),
+      write: async (value) => {
+        current = value.slice();
+      },
+      backup: async () => 'backup.pdf',
+    },
+    font,
+  );
+  assert.deepEqual(await session.renderBytes(), plainBytes);
+  current = formBytes;
+  await session.reload();
+  const reloadedDisplay = await session.renderBytes();
+  assert.notDeepEqual(reloadedDisplay, plainBytes);
+  assert.equal(
+    (await PDFDocument.load(reloadedDisplay)).getPages()[1]!.node.Annots()?.size() ?? 0,
+    0,
+  );
+  await session.restore(plainBytes);
+  assert.deepEqual(await session.renderBytes(), plainBytes);
 });

@@ -453,8 +453,10 @@ export function verifyShapes(
 }
 
 /** Display copy: our shapes are painted live by the editor. */
-export function stripShapes(pdf: PDFDocument): void {
-  for (const entry of ownedEntries(pdf)) {
+export function stripShapes(pdf: PDFDocument): boolean {
+  const entries = ownedEntries(pdf);
+  for (const entry of entries) {
     remove(entry.page, entry.dict);
   }
+  return entries.length > 0;
 }

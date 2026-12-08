@@ -1,4 +1,4 @@
-import { FIELD_PREFIX, readTextPdf, renderTextPdf, writeTextPdfResult } from './text-engine.ts';
+import { FIELD_PREFIX, openTextPdf, writeTextPdfResult } from './text-engine.ts';
 import type {
   AddedField,
   BoxUpdate,
@@ -226,12 +226,13 @@ export class TextSession {
   snapshot: TextSnapshot;
   renderEpoch = 0;
   renderBytes(): Promise<Uint8Array> {
-    return renderTextPdf(this.seed.slice());
+    return Promise.resolve((this.displayBytes ?? this.seed).slice());
   }
   status: SaveStatus = 'saved';
   error = '';
   backupPath = '';
   private seed: Uint8Array;
+  private displayBytes?: Uint8Array;
   private baseline: Uint8Array;
   private store: PdfStore;
   private font: PdfFonts;
@@ -316,10 +317,17 @@ export class TextSession {
     return empty.length;
   }
 
-  private constructor(store: PdfStore, font: PdfFonts, seed: Uint8Array, snapshot: TextSnapshot) {
+  private constructor(
+    store: PdfStore,
+    font: PdfFonts,
+    seed: Uint8Array,
+    snapshot: TextSnapshot,
+    displayBytes?: Uint8Array,
+  ) {
     this.store = store;
     this.font = font;
     this.seed = seed;
+    this.displayBytes = displayBytes;
     this.baseline = seed;
     this.snapshot = snapshot;
     this.seedStrokeIds = new Set(snapshot.strokes.map((stroke) => stroke.id));
@@ -327,17 +335,14 @@ export class TextSession {
   }
 
   static async open(store: PdfStore, font: PdfFonts): Promise<TextSession> {
-    const bytes = await store.read();
-    const draft = await store.draft?.read();
-    const session = new TextSession(
-      store,
-      font,
-      draft?.bytes.slice() ?? bytes.slice(),
-      await readTextPdf(draft?.bytes ?? bytes),
-    );
-    session.baseline = bytes.slice();
+    const [bytes, draft] = await Promise.all([store.read(), store.draft?.read()]);
+    const source = draft?.bytes ?? bytes;
+    const { snapshot, displayBytes } = await openTextPdf(source);
+    const seed = source.slice();
+    const session = new TextSession(store, font, seed, snapshot, displayBytes);
+    session.baseline = draft ? bytes.slice() : seed;
     if (draft) {
-      session.lastDraft = { baseline: session.baseline, bytes: draft.bytes.slice() };
+      session.lastDraft = { baseline: session.baseline, bytes: seed };
     }
     if (draft && !equalBytes(bytes, draft.bytes)) {
       session.revision = 1;
@@ -2221,7 +2226,7 @@ export class TextSession {
   restore(bytes: Uint8Array): Promise<void> {
     bytes = bytes.slice();
     const restore = async (): Promise<void> => {
-      const snapshot = await readTextPdf(bytes);
+      const { snapshot, displayBytes } = await openTextPdf(bytes);
       if (!equalBytes(await this.store.read(), this.baseline)) {
         return this.conflict();
       }
@@ -2238,7 +2243,7 @@ export class TextSession {
           return this.conflict();
         }
         await this.draftQueue.catch(() => {});
-        this.reset(bytes, snapshot);
+        this.reset(bytes, snapshot, displayBytes);
         this.backupPath = recovery;
         await this.store.draft?.clear();
         this.status = 'saved';
@@ -2288,12 +2293,14 @@ export class TextSession {
     return result;
   }
 
-  private reset(bytes: Uint8Array, snapshot: TextSnapshot): void {
+  private reset(bytes: Uint8Array, snapshot: TextSnapshot, displayBytes?: Uint8Array): void {
     this.cancelAutosave();
     this.firstPendingAt = undefined;
     this.lastCheckpointAt = undefined;
-    this.seed = bytes.slice();
-    this.baseline = bytes.slice();
+    const seed = bytes.slice();
+    this.seed = seed;
+    this.displayBytes = displayBytes;
+    this.baseline = seed;
     this.snapshot = snapshot;
     this.renderEpoch++;
     this.candidate = undefined;
@@ -2588,9 +2595,9 @@ export class TextSession {
   reload(): Promise<void> {
     return this.replaceDocument(async () => {
       const bytes = await this.store.read();
-      const snapshot = await readTextPdf(bytes);
+      const { snapshot, displayBytes } = await openTextPdf(bytes);
       await this.draftQueue.catch(() => {});
-      this.reset(bytes, snapshot);
+      this.reset(bytes, snapshot, displayBytes);
       await this.store.draft?.clear();
       this.status = 'saved';
       this.error = '';

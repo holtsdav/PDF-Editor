@@ -287,12 +287,8 @@ function markOf(item: Located): PdfMark | undefined {
   };
 }
 
-/**
- * Highlights and notes, our own and other apps'. Our own must be valid (we wrote them);
- * a foreign annotation we cannot represent faithfully is skipped and left untouched.
- */
-export function readMarks(pdf: PDFDocument): PdfMark[] {
-  const marks: PdfMark[] = [];
+function validLocatedMarks(pdf: PDFDocument): { item: Located; mark: PdfMark }[] {
+  const result: { item: Located; mark: PdfMark }[] = [];
   const ids = new Set<string>();
   for (const item of locate(pdf)) {
     const mark = markOf(item);
@@ -315,9 +311,17 @@ export function readMarks(pdf: PDFDocument): PdfMark[] {
       }
     }
     ids.add(item.id);
-    marks.push(mark);
+    result.push({ item, mark });
   }
-  return marks;
+  return result;
+}
+
+/**
+ * Highlights and notes, our own and other apps'. Our own must be valid (we wrote them);
+ * a foreign annotation we cannot represent faithfully is skipped and left untouched.
+ */
+export function readMarks(pdf: PDFDocument): PdfMark[] {
+  return validLocatedMarks(pdf).map(({ mark }) => mark);
 }
 
 const decimal = (value: number) => String(Math.round(value * 1000) / 1000);
@@ -601,12 +605,12 @@ export function verifyMarks(
 }
 
 /** Display copy: editable marks (ours and other apps') are painted live, so drop them and their popups. */
-export function stripMarks(pdf: PDFDocument): void {
-  const shown = new Set(readMarks(pdf).map((mark) => mark.id));
-  const items = locate(pdf).filter((item) => shown.has(item.id));
-  for (const item of items.reverse()) {
-    removeLocated(item);
+export function stripMarks(pdf: PDFDocument): boolean {
+  const items = validLocatedMarks(pdf);
+  for (let i = items.length - 1; i >= 0; i--) {
+    removeLocated(items[i]!.item);
   }
+  return items.length > 0;
 }
 
 /** Same text line: the rectangles overlap vertically by more than half the smaller height. */

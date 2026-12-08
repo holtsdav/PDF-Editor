@@ -107,18 +107,42 @@ function text(value: unknown): string | undefined {
     : undefined;
 }
 
-function pageOf(pdf: PDFDocument, widget: PDFWidgetAnnotation): number {
+export interface PageLookup {
+  /** 1-based page number of a widget annotation, or 0 when unattached. */
+  pageNumber(widget: PDFWidgetAnnotation): number;
+}
+
+/** Index every page ref and annotation dict once for O(1) widget-to-page lookups. */
+export function createPageLookup(pdf: PDFDocument): PageLookup {
+  const byRef = new Map<string, number>();
+  const byAnnot = new Map<PDFDict, number>();
   const pages = pdf.getPages();
-  const index = pages.findIndex(
-    (page) =>
-      widget.P()?.toString() === page.ref.toString() ||
-      (page.node
-        .Annots()
-        ?.asArray()
-        .some((ref) => pdf.context.lookup(ref) === widget.dict) ??
-        false),
-  );
-  return index + 1;
+  for (let i = 0; i < pages.length; i++) {
+    const page = pages[i]!;
+    const number = i + 1;
+    byRef.set(page.ref.toString(), number);
+    const annots = page.node.Annots()?.asArray();
+    if (!annots) {
+      continue;
+    }
+    for (const ref of annots) {
+      const dict = pdf.context.lookup(ref);
+      if (dict instanceof PDFDict && !byAnnot.has(dict)) {
+        byAnnot.set(dict, number);
+      }
+    }
+  }
+  return {
+    pageNumber(widget: PDFWidgetAnnotation): number {
+      const pRef = widget.P();
+      const fromRef = pRef ? byRef.get(pRef.toString()) : undefined;
+      const fromAnnot = byAnnot.get(widget.dict);
+      if (fromRef !== undefined && fromAnnot !== undefined) {
+        return Math.min(fromRef, fromAnnot);
+      }
+      return fromRef ?? fromAnnot ?? 0;
+    },
+  };
 }
 
 function chosenOptions(field: PDFDropdown | PDFOptionList): ChoiceOption[] {
@@ -155,7 +179,10 @@ function editable(field: ChoicePdfField): boolean {
 }
 
 /** Read every checkbox, radio group, dropdown and list box with stable widget positions. */
-export function readChoices(pdf: PDFDocument): ChoiceField[] {
+export function readChoices(
+  pdf: PDFDocument,
+  pageLookup: PageLookup = createPageLookup(pdf),
+): ChoiceField[] {
   const choices: ChoiceField[] = [];
   for (const field of pdf.getForm().getFields()) {
     if (!isChoice(field)) {
@@ -169,7 +196,7 @@ export function readChoices(pdf: PDFDocument): ChoiceField[] {
     const widgets: ChoiceWidget[] = [];
     let located = true;
     field.acroField.getWidgets().forEach((widget, index) => {
-      const page = pageOf(pdf, widget);
+      const page = pageLookup.pageNumber(widget);
       if (page < 1) {
         located = false;
         return;

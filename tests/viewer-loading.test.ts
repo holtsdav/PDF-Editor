@@ -942,3 +942,93 @@ test('left and right arrow keys turn whole pages without stealing typing or obje
   assert.equal(key(doc.body, { key: 'ArrowRight' }).handled, false);
   f.dom.window.close();
 });
+
+test('multi-page open builds all shells from snapshot metadata while loading only the initial page eagerly', async () => {
+  const f = fixture();
+  const doc = f.doc;
+  const pdf = await PDFDocument.create();
+  for (let i = 0; i < 6; i++) {
+    pdf.addPage([600, 800]);
+  }
+  const bytes = await pdf.save();
+  const requested: number[] = [];
+  const task = getDocument({ data: bytes.slice() });
+  try {
+    const realPdf = await task.promise;
+    const proxyPdf = {
+      numPages: realPdf.numPages,
+      getPage: async (number: number) => {
+        requested.push(number);
+        return realPdf.getPage(number);
+      },
+    };
+    const root = doc.createElement('div');
+    const scroller = doc.createElement('div');
+    const stack = doc.createElement('div');
+    scroller.append(stack);
+    root.append(scroller);
+    doc.body.append(root);
+    Object.defineProperties(scroller, {
+      clientWidth: { value: 640 },
+      offsetWidth: { value: 640 },
+      clientHeight: { value: 400 },
+    });
+    const surface = Object.assign(Object.create(PdfSurface.prototype), {
+      root,
+      native: { element: doc.createElement('div'), initialPage: 1 },
+      scroller,
+      stack,
+      message: doc.createElement('div'),
+      count: doc.createElement('span'),
+      pageInput: doc.createElement('input'),
+      zoomButton: doc.createElement('button'),
+      entries: [],
+      paintedEntries: new Set(),
+      pendingRenders: new Map(),
+      loadingTasks: new Set(),
+      scannedEntries: new Set(),
+      textLayerEnds: new Map(),
+      currentPage: 1,
+      rotation: 0,
+      scale: 'width',
+      epoch: -1,
+      generation: 0,
+      searchGeneration: 0,
+      closed: false,
+      session: {
+        renderEpoch: 0,
+        renderBytes: async () => bytes.slice(),
+        snapshot: {
+          pages: Array.from({ length: 6 }, () => [0, 0, 600, 800]),
+          pageRotations: [0, 0, 0, 0, 0, 0],
+        },
+      },
+      library: {
+        getDocument: () => ({
+          promise: Promise.resolve(proxyPdf),
+          destroy: async () => {},
+        }),
+      },
+      cancelLineScan() {},
+      clearSuggestions() {},
+      refreshSuggestions() {},
+      requestVisible() {},
+      queueFloatingToolbar() {},
+    }) as {
+      loadDocument(): Promise<void>;
+      ensurePage(entry: unknown): Promise<unknown>;
+      entries: { page?: unknown; native: { number: number; viewport: { width: number } } }[];
+    };
+    await surface.loadDocument();
+    assert.equal(surface.entries.length, 6);
+    assert.deepEqual(requested, [1], 'only the initial page should be fetched eagerly');
+    assert.equal(surface.entries[4]!.page, undefined);
+    assert(surface.entries[4]!.native.viewport.width > 0);
+    await surface.ensurePage(surface.entries[4]!);
+    assert.deepEqual(requested, [1, 5], 'distant pages load on demand');
+    assert.ok(surface.entries[4]!.page);
+  } finally {
+    await task.destroy();
+    f.dom.window.close();
+  }
+});
