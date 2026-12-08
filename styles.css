@@ -1270,13 +1270,38 @@ button.pfs-choice.is-round {
   background: var(--background-primary);
   color: var(--text-normal);
 }
-.pfs-mark-note {
-  border: 1px solid rgba(0, 0, 0, 0.45);
-  border-radius: 2px;
-  color: #222;
+/* Obsidian styles every button; the note is only its bubble. */
+button.pfs-mark-note.pfs-mark-ui,
+button.pfs-mark-note.pfs-mark-ui:hover {
+  border: 0;
+  border-radius: 0;
+  padding: 0;
+  background: transparent;
+  box-shadow: none;
+  filter: drop-shadow(0 1px 1.5px rgba(0, 0, 0, 0.35));
 }
-.pfs-mark-badge svg,
 .pfs-mark-note svg {
+  width: 100%;
+  height: 100%;
+  overflow: visible;
+}
+.pfs-note-bubble {
+  stroke: rgba(0, 0, 0, 0.45);
+  stroke-width: 0.8;
+  stroke-linejoin: round;
+}
+.pfs-note-lines {
+  fill: none;
+  stroke: rgba(0, 0, 0, 0.6);
+  stroke-width: 1.1;
+  stroke-linecap: round;
+}
+.pfs-mark-note:hover .pfs-note-bubble,
+.pfs-mark-note:focus-visible .pfs-note-bubble {
+  stroke: var(--interactive-accent);
+  stroke-width: 1.4;
+}
+.pfs-mark-badge svg {
   width: 70%;
   height: 70%;
 }
@@ -1499,50 +1524,68 @@ button.pfs-choice.is-round {
 .pfs-shape.is-preview {
   opacity: 0.7;
 }
-.pfs-shape-menu {
-  position: fixed;
+.pfs-shape-menu.pfs-tool-popover {
   z-index: var(--layer-menu, 65);
+}
+.pfs-shape-tiles {
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+  gap: 4px;
+}
+.pfs-shape-tiles.is-two {
+  grid-template-columns: repeat(2, 1fr);
+}
+.pfs-tool-popover .pfs-shape-tile {
   display: flex;
   flex-direction: column;
-  gap: 6px;
-  padding: 8px;
-  background: var(--background-primary);
-  border: 1px solid var(--background-modifier-border);
-  border-radius: 8px;
-  box-shadow: var(--shadow-s);
-}
-.pfs-shape-menu-row {
-  display: flex;
   align-items: center;
-  gap: 6px;
+  justify-content: center;
+  height: 52px;
+  padding: 4px;
+  gap: 4px;
+  font-size: 11px;
+  background: var(--background-secondary);
+  border: 1px solid transparent;
+  box-shadow: none;
+  color: var(--text-muted);
 }
-.pfs-shape-choice[aria-pressed='true'] {
+.pfs-tool-popover .pfs-shape-tile:hover:not(:disabled) {
+  color: var(--text-normal);
+}
+.pfs-tool-popover .pfs-shape-tile[aria-pressed='true'] {
   background: var(--background-modifier-active-hover);
-  color: var(--interactive-accent);
+  border-color: var(--interactive-accent);
+  color: var(--text-normal);
 }
-.pfs-shape-choice.pfs-mark-swatch[aria-pressed='true'] {
-  outline: 2px solid var(--interactive-accent);
-  outline-offset: 1px;
+.pfs-shape-tile:disabled {
+  opacity: 0.4;
 }
-.pfs-shape-fill-choice::before {
-  content: '';
+.pfs-shape-tile-icon,
+.pfs-shape-tile-icon svg {
+  width: 18px;
+  height: 18px;
+}
+.pfs-shape-fill-sample {
+  width: 16px;
+  height: 16px;
+  border: 2px solid currentColor;
+  border-radius: 3px;
+}
+.pfs-shape-fill-sample.is-filled {
+  background: currentColor;
+}
+/* The shape options arrow sits against the shape button, like a split button. */
+.pdf-form-studio-toolbar .pdf-form-studio-icon.pfs-shape-options-button {
+  width: 16px;
+  min-width: 16px;
+  margin-left: -4px;
+  padding: 0;
+  border-radius: 0 var(--radius-s) var(--radius-s) 0;
+}
+.pdf-form-studio-toolbar .pfs-shape-options-button svg {
   width: 14px;
   height: 14px;
-  border: 2px solid currentColor;
-  border-radius: 2px;
-}
-.pfs-shape-fill-choice.is-filled::before {
-  background: currentColor;
-}
-.pfs-shape-width-choice::before {
-  content: '';
-  width: 18px;
-  height: var(--pfs-line-width, 2px);
-  background: currentColor;
-}
-.pdf-form-studio-toolbar .pfs-shape-options-button {
-  width: 18px;
-  min-width: 18px;
+  stroke-width: 2.25px;
 }
 .pfs-shapes[data-tool='select'] .pfs-shape-rotate {
   cursor: grab;
@@ -1638,6 +1681,12 @@ button.pfs-choice.is-round {
   padding: 7px 0;
   box-sizing: border-box;
 }
-.pfs-mark-delete.mod-warning {
+/* A plain icon button: Obsidian's mod-warning paints a red block that hides the icon. */
+.pfs-mark-delete.clickable-icon {
   color: var(--text-error);
+  background: transparent;
+}
+.pfs-mark-delete.clickable-icon:hover {
+  color: var(--text-error);
+  background: rgb(var(--color-red-rgb) / 0.12);
 }

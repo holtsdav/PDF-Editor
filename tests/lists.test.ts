@@ -24,6 +24,9 @@ test('bullets and numbers toggle on the selected lines and keep the caret on the
   assert.deepEqual([empty.value, empty.start], ['• ', 2]);
   assert.equal(toggleList(at('Milk\n', 5), 'number').value, 'Milk\n1. ');
   assert.equal(toggleList(empty, 'bullet').value, '');
+  // A typed "- " item turns into a bullet when Enter continues the list.
+  const typed = continueList(at('Hallo\n- Hi', 11))!;
+  assert.deepEqual([typed.value, typed.start], ['Hallo\n• Hi\n• ', 13]);
 });
 
 test('indenting nests items, changes bullet style and numbers each level separately', () => {

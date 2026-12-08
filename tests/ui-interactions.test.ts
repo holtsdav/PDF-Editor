@@ -2324,7 +2324,10 @@ test('selected PDF text is highlighted, commented and saved; notes are placed wi
     const swatches = [...bar.querySelectorAll<HTMLButtonElement>('.pfs-mark-swatch')];
     assert.equal(swatches.length, 4);
     swatches[1]!.click(); // green
-    assert.equal(f.doc.querySelector('.pfs-selection-bar'), null);
+    // The text stays selected (with its bar) so another markup can follow.
+    assert.ok(f.doc.querySelector('.pfs-selection-bar'));
+    assert.equal(selection.rangeCount, 1);
+    selection.removeAllRanges();
     const marks = f.session.snapshot.marks!;
     assert.equal(marks.length, 1);
     // Two selection rectangles on one line become one PDF quad (y flipped).

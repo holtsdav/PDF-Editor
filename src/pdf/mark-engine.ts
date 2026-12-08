@@ -360,22 +360,35 @@ function lineAppearance(mark: PdfMark): string {
   ].join('\n');
 }
 
-/** A folded sticky note with text lines, drawn without fonts so every reader can paint it. */
+/**
+ * A comment bubble with two text lines, drawn without fonts so every reader paints it.
+ * The editor shows the same shape (NOTE_BUBBLE_PATH) on the page.
+ */
 function noteAppearance(mark: PdfMark): string {
-  const size = NOTE_SIZE;
   const color = mark.color.map(decimal).join(' ');
+  const k = 1.38; // Bezier handle for the 2.5 pt corner radius.
   return [
     'q',
     `${color} rg 0.25 0.25 0.25 RG 0.8 w 1 j`,
-    `0.5 0.5 m ${size - 6} 0.5 l ${size - 0.5} 6 l ${size - 0.5} ${size - 0.5} l 0.5 ${size - 0.5} l h B`,
-    `${size - 6} 0.5 m ${size - 6} 6 l ${size - 0.5} 6 l S`,
-    '0.25 0.25 0.25 RG 1 w',
-    `4 ${size - 5} m ${size - 4} ${size - 5} l S`,
-    `4 ${size - 9} m ${size - 4} ${size - 9} l S`,
-    `4 ${size - 13} m ${size - 9} ${size - 13} l S`,
+    '4 17.5 m 16 17.5 l',
+    `${16 + k} 17.5 18.5 ${15 + k} 18.5 15 c`,
+    '18.5 7 l',
+    `18.5 ${7 - k} ${16 + k} 4.5 16 4.5 c`,
+    '9 4.5 l 5 1.3 l 5 4.5 l 4 4.5 l',
+    `${4 - k} 4.5 1.5 ${7 - k} 1.5 7 c`,
+    '1.5 15 l',
+    `1.5 ${15 + k} ${4 - k} 17.5 4 17.5 c`,
+    'h B',
+    '0.25 0.25 0.25 RG 1.1 w 1 J',
+    '5 13 m 15 13 l S',
+    '5 9.5 m 12 9.5 l S',
     'Q',
   ].join('\n');
 }
+
+/** The note bubble as an SVG path in a 20 × 20 box (y down), matching noteAppearance. */
+export const NOTE_BUBBLE_PATH =
+  'M4 2.5h12a2.5 2.5 0 0 1 2.5 2.5v8a2.5 2.5 0 0 1-2.5 2.5H9l-4 3.2v-3.2H4A2.5 2.5 0 0 1 1.5 13V5A2.5 2.5 0 0 1 4 2.5z';
 
 function appearanceStream(pdf: PDFDocument, mark: PdfMark): PDFRef {
   const context = pdf.context;

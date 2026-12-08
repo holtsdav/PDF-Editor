@@ -20,7 +20,7 @@ interface Line {
   text: string;
 }
 
-const LINE = /^((?: {4})*)( {0,3})(?:([•◦▪‣–-]) |(\d{1,3}|[a-z])([.)]) )?(.*)$/s;
+const LINE = /^((?: {4})*)( {0,3})(?:([•◦▪‣–*-]) |(\d{1,3}|[a-z])([.)]) )?(.*)$/s;
 
 function parse(line: string): Line {
   const match = LINE.exec(line)!;
@@ -193,6 +193,20 @@ export function continueList(edit: TextEdit): TextEdit | undefined {
       item.marker = '';
       item.rest = '';
     });
+  }
+  if (line.kind === 'bullet' && line.marker !== bullet(line.level)) {
+    // A typed "- " or "* " item becomes a real bullet once the list continues.
+    return continueList(
+      editLines(
+        edit,
+        (item) => {
+          if (item.kind === 'bullet') {
+            item.marker = bullet(item.level);
+          }
+        },
+        false,
+      ),
+    );
   }
   const marker = line.kind === 'bullet' ? bullet(line.level) : numberLabel(line.level, 1);
   const insert = `\n${INDENT.repeat(line.level)}${line.rest}${marker}`;

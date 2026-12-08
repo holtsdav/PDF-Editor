@@ -23,7 +23,13 @@ import { ruledAnswerBlock } from '../pdf/ruled-text';
 import { labelOverlay } from './overlay-label';
 import { setAttr, setProp, setStyle, setText } from './dom';
 import type { ChoiceField, ChoiceWidget } from '../pdf/choice-engine';
-import { isTextMark, lineQuads, subtractQuads, textLine } from '../pdf/mark-engine';
+import {
+  NOTE_BUBBLE_PATH,
+  isTextMark,
+  lineQuads,
+  subtractQuads,
+  textLine,
+} from '../pdf/mark-engine';
 import { markCallout, textInBoxes } from '../pdf/mark-export';
 import type { MarkKind, TextMarkKind } from '../pdf/mark-engine';
 import { continueList, indent, toggleList } from '../pdf/list-format';
@@ -98,6 +104,8 @@ interface AnswerLine {
   page: number;
   rect: Rect;
 }
+/** Width in PDF points of a text box placed with a click; it widens while typed into. */
+const DEFAULT_BOX_WIDTH = 100;
 const objectClipboardType = 'application/x-pdf-editor-objects';
 const webObjectClipboardType = `web ${objectClipboardType}`;
 interface ObjectCopy {
@@ -249,6 +257,8 @@ export class TextEditor extends Component {
   };
   private selectedShape?: string;
   private selectedImage?: string;
+  /** Text boxes placed with a click: they widen while typed into until resized by hand. */
+  private autoWidth = new Set<string>();
   private measure?: HTMLTextAreaElement;
   private imageUrls = new Map<string, string>();
   /** Page and PDF point under the pointer, for placing pasted pictures. */
@@ -3051,10 +3061,9 @@ export class TextEditor extends Component {
     } catch (error) {
       this.showError(error);
     }
-    this.native.element.ownerDocument.getSelection()?.removeAllRanges();
-    this.hideSelectionBar();
-    this.updateHighlightButton();
+    // Keep the text selected so another markup can follow; the bar shows the new state.
     this.refresh();
+    this.updateSelectionBar();
     this.scheduleSave();
   }
 
@@ -3381,10 +3390,13 @@ export class TextEditor extends Component {
     } catch (error) {
       this.showError(error);
     }
-    this.native.element.ownerDocument.getSelection()?.removeAllRanges();
-    this.hideSelectionBar();
-    this.updateHighlightButton();
+    if (mode === 'comment' && opened) {
+      this.native.element.ownerDocument.getSelection()?.removeAllRanges();
+      this.hideSelectionBar();
+    }
     this.refresh();
+    // Otherwise keep the text selected so another markup can follow.
+    this.updateSelectionBar();
     this.scheduleSave();
     if (mode === 'comment' && opened) {
       this.openMarkPopover(opened.entry, opened.id, false);
@@ -4166,7 +4178,7 @@ export class TextEditor extends Component {
   private addTextBoxAt(entry: PageLayer, [x, y]: Point): void {
     const session = this.session!;
     const bounds = session.snapshot.pages[entry.page.number - 1]!;
-    const width = Math.min(240, bounds[2] - bounds[0]);
+    const width = Math.min(DEFAULT_BOX_WIDTH, bounds[2] - bounds[0]);
     const height = this.fontSize * 1.4 + 8;
     const left = Math.max(bounds[0], Math.min(bounds[2] - width, x));
     const top = Math.max(bounds[1] + height, Math.min(bounds[3], y + this.fontSize));
@@ -4663,30 +4675,32 @@ export class TextEditor extends Component {
     }
     const doc = anchor.ownerDocument;
     const menu = doc.createElement('div');
-    menu.className = 'pfs-shape-menu pfs-mark-ui';
+    // Same look as the pen and highlighter options.
+    menu.className = 'pfs-tool-popover pfs-shape-menu pfs-mark-ui';
     menu.setAttribute('role', 'dialog');
     menu.setAttribute('aria-label', 'Shape options');
-    const row = (label: string) => {
-      const element = doc.createElement('div');
-      element.className = 'pfs-shape-menu-row';
-      element.setAttribute('role', 'group');
-      element.setAttribute('aria-label', label);
-      menu.append(element);
-      return element;
+    menu.createDiv({ cls: 'pfs-popover-heading', text: 'Shape' });
+    const section = (label: string, cls: string) => {
+      menu.createDiv({ cls: 'pfs-property-label', text: label });
+      return menu.createDiv({ cls, attr: { role: 'group', 'aria-label': label } });
     };
-    const choice = (parent: HTMLElement, label: string, pressed: boolean, apply: () => void) => {
-      const element = doc.createElement('button');
-      element.type = 'button';
-      element.className = 'clickable-icon pfs-shape-choice';
-      element.setAttribute('aria-pressed', String(pressed));
-      setTooltip(element, label);
+    const choice = (
+      parent: HTMLElement,
+      label: string,
+      pressed: boolean,
+      cls: string,
+      apply: () => void,
+    ) => {
+      const element = parent.createEl('button', {
+        cls,
+        attr: { type: 'button', 'aria-label': label, 'aria-pressed': String(pressed) },
+      });
       element.addEventListener('pointerdown', (event) => event.preventDefault());
       element.addEventListener('click', () => {
         apply();
         this.closeShapeMenu();
         this.toggleShapeMenu(anchor);
       });
-      parent.append(element);
       return element;
     };
     const selected = () =>
@@ -4702,60 +4716,68 @@ export class TextEditor extends Component {
         }
       }
     };
-    const kinds = row('Shape');
+    const kinds = section('Type', 'pfs-shape-tiles');
     for (const { kind, label, icon } of SHAPE_KINDS) {
-      setIcon(
-        choice(kinds, label, this.shapeStyle.kind === kind, () => {
-          this.shapeStyle = { ...this.shapeStyle, kind };
-          setIcon(this.tools.get('shape')!, icon);
-          this.setTool('shape');
-        }),
-        icon,
-      );
+      const element = choice(kinds, label, this.shapeStyle.kind === kind, 'pfs-shape-tile', () => {
+        this.shapeStyle = { ...this.shapeStyle, kind };
+        setIcon(this.tools.get('shape')!, icon);
+        this.setTool('shape');
+      });
+      setIcon(element.createSpan({ cls: 'pfs-shape-tile-icon' }), icon);
+      element.createSpan({ text: label });
     }
-    const fill = row('Fill');
     const boxedKind = this.shapeStyle.kind === 'rectangle' || this.shapeStyle.kind === 'ellipse';
+    const fill = section('Style', 'pfs-shape-tiles is-two');
     for (const filled of [false, true]) {
       const element = choice(
         fill,
         filled ? 'Filled' : 'Outline only',
         this.shapeStyle.filled === filled,
+        'pfs-shape-tile',
         () => {
           this.shapeStyle = { ...this.shapeStyle, filled };
           restyle({ fill: filled ? (selected()?.color ?? this.shapeStyle.color) : null });
         },
       );
-      element.classList.add('pfs-shape-fill-choice');
-      element.classList.toggle('is-filled', filled);
+      element.createSpan({ cls: `pfs-shape-fill-sample${filled ? ' is-filled' : ''}` });
+      element.createSpan({ text: filled ? 'Filled' : 'Outline' });
       element.disabled = !boxedKind && !selected()?.box;
     }
-    const colors = row('Color');
+    const colors = section('Color', 'pfs-color-grid');
     for (const { name, color } of SHAPE_COLORS) {
       const element = choice(
         colors,
         name,
         color.every((v, i) => v === this.shapeStyle.color[i]),
+        'pfs-swatch',
         () => {
           this.shapeStyle = { ...this.shapeStyle, color };
           const shape = selected();
           restyle({ color, ...(shape?.fill ? { fill: color } : {}) });
         },
       );
-      element.classList.add('pfs-mark-swatch');
-      element.style.backgroundColor = cssColor(color);
+      element.style.setProperty('--swatch', cssColor(color));
+      setIcon(element.createSpan({ cls: 'pfs-swatch-check' }), 'check');
     }
-    const widths = row('Line width');
+    const widths = section('Thickness', 'pfs-widths');
     for (const width of SHAPE_WIDTHS) {
-      const element = choice(widths, `${width} pt line`, this.shapeStyle.width === width, () => {
-        this.shapeStyle = { ...this.shapeStyle, width };
-        restyle({ width });
-      });
-      element.classList.add('pfs-shape-width-choice');
-      element.style.setProperty('--pfs-line-width', `${width}px`);
+      const element = choice(
+        widths,
+        `${width} pt line`,
+        this.shapeStyle.width === width,
+        'pfs-width-option',
+        () => {
+          this.shapeStyle = { ...this.shapeStyle, width };
+          restyle({ width });
+        },
+      );
+      const stroke = element.createSpan({ cls: 'pfs-width-track' }).createSpan();
+      stroke.style.height = `${width}px`;
+      element.createSpan({ text: `${width} pt` });
     }
     const box = anchor.getBoundingClientRect();
     const view = doc.defaultView!;
-    menu.style.left = `${Math.max(4, Math.min(box.left - 80, view.innerWidth - 200))}px`;
+    menu.style.left = `${Math.max(8, Math.min(box.left - 120, view.innerWidth - 288))}px`;
     menu.style.top = `${box.bottom + 4}px`;
     doc.body.append(menu);
     this.shapeMenu = menu;
@@ -4864,9 +4886,19 @@ export class TextEditor extends Component {
           top: `${top}px`,
           width: `${right - left}px`,
           height: `${bottom - top}px`,
-          backgroundColor: color,
         });
-        setIcon(element, 'sticky-note');
+        // The same comment bubble the saved PDF draws.
+        const svg = doc.createElementNS('http://www.w3.org/2000/svg', 'svg');
+        svg.setAttribute('viewBox', '0 0 20 20');
+        const bubble = doc.createElementNS('http://www.w3.org/2000/svg', 'path');
+        bubble.setAttribute('d', NOTE_BUBBLE_PATH);
+        bubble.setAttribute('fill', color);
+        bubble.setAttribute('class', 'pfs-note-bubble');
+        const lines = doc.createElementNS('http://www.w3.org/2000/svg', 'path');
+        lines.setAttribute('d', 'M5 7h10M5 10.5h7');
+        lines.setAttribute('class', 'pfs-note-lines');
+        svg.append(bubble, lines);
+        element.replaceChildren(svg);
         setTooltip(element, mark.comment || 'Comment');
         element.onclick = open;
         continue;
@@ -5000,7 +5032,7 @@ export class TextEditor extends Component {
     row.append(spacer);
     const remove = doc.createElement('button');
     remove.type = 'button';
-    remove.className = 'clickable-icon pfs-mark-delete mod-warning';
+    remove.className = 'clickable-icon pfs-mark-delete';
     setIcon(remove, 'trash-2');
     setTooltip(
       remove,
@@ -5513,6 +5545,20 @@ export class TextEditor extends Component {
       overflow: 'hidden',
       margin: '0',
     });
+    const viewportBox = entry.page.viewport;
+    const turned = (((viewportBox.rotation - widget.rotation) % 360) + 360) % 360;
+    let widened: number | undefined;
+    if (this.autoWidth.has(field.name) && !field.ruled && turned === 0) {
+      // Widen to the longest typed line, up to the page edge; wrap from there on.
+      const [left, , right] = screenRectangle(viewportBox, widget.rect);
+      Object.assign(measure.style, { whiteSpace: 'pre', width: `${right - left}px` });
+      const wanted = Math.min(measure.scrollWidth + 2, viewportBox.width - left);
+      Object.assign(measure.style, { whiteSpace: 'pre-wrap' });
+      if (wanted > right - left + 0.5) {
+        widened = wanted;
+        Object.assign(measure.style, { width: `${wanted}px` });
+      }
+    }
     const height = Math.max(
       measure.scrollHeight + 1,
       (field.fontSize * (field.lineSpacing ?? 1.2) + 2) * entry.page.viewport.scale,
@@ -5530,12 +5576,11 @@ export class TextEditor extends Component {
       this.session!.fitRuledField(field.name, measuredRows);
     }
     if (!field.ruled) {
-      const screen = growBox(
-        screenRectangle(viewport, widget.rect),
-        [0, 0, viewport.width, viewport.height],
-        height,
-        angle,
-      );
+      const start = screenRectangle(viewport, widget.rect);
+      if (widened !== undefined) {
+        start[2] = start[0] + widened;
+      }
+      const screen = growBox(start, [0, 0, viewport.width, viewport.height], height, angle);
       const rect = pdfRectangle(viewport, [screen[0], screen[1]], [screen[2], screen[3]]);
       if (preview) {
         this.positionField(entry, control, field, rect, widget.rotation);
@@ -5817,6 +5862,9 @@ export class TextEditor extends Component {
         if (control.preview && signature() === gesture.signature) {
           const rect = control.preview;
           control.preview = undefined;
+          if (gesture.handle) {
+            this.autoWidth.delete(name);
+          }
           this.session!.updateBox(
             name,
             pdfRectangle(entry.page.viewport, [rect[0], rect[1]], [rect[2], rect[3]]),
@@ -5909,6 +5957,7 @@ export class TextEditor extends Component {
       );
       this.session!.updateBox(name, pdfRectangle(viewport, [rect[0], rect[1]], [rect[2], rect[3]]));
       if (handle) {
+        this.autoWidth.delete(name);
         this.growField(entry, control);
       }
       this.scheduleSave();
@@ -5994,7 +6043,7 @@ export class TextEditor extends Component {
       if (!dragged) {
         screenStart = [start[0], Math.max(0, start[1] - this.fontSize * scale)];
         screenEnd = [
-          Math.min(entry.page.viewport.width, start[0] + 240 * scale),
+          Math.min(entry.page.viewport.width, start[0] + DEFAULT_BOX_WIDTH * scale),
           Math.min(entry.page.viewport.height, start[1] + 6 * scale),
         ];
       }
@@ -6021,6 +6070,9 @@ export class TextEditor extends Component {
           letterSpacing: this.letterSpacing,
           ...(field.ruled ? {} : { lineSpacing: this.lineSpacing }),
         });
+        if (!dragged) {
+          this.autoWidth.add(field.name);
+        }
         this.setTool('select');
         this.selected = field.name;
         this.selectedStroke = undefined;
