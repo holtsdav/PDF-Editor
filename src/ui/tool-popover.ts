@@ -1,6 +1,12 @@
 import { Component, setIcon, setTooltip } from 'obsidian';
 import { cssColor, parseColor, fontFaces } from '../pdf/text-format';
 import type { FontFamily, PdfColor } from '../pdf/text-format';
+import {
+  LINE_WIDTH_RANGE,
+  TEXT_SIZE_RANGE,
+  customColorSwatch,
+  customSizeInput,
+} from './custom-controls';
 
 export const colors = [
   ['Black', '#161616'],
@@ -71,7 +77,7 @@ export class ToolPopover extends Component {
   constructor(anchor: HTMLElement, options: Options) {
     super();
     const doc = anchor.ownerDocument;
-    const el = (this.element = doc.createElement('div'));
+    const el = (this.element = doc.win.createDiv());
     el.className = 'pfs-tool-popover';
     el.setAttribute('role', 'dialog');
     el.setAttribute('aria-label', options.title);
@@ -101,10 +107,16 @@ export class ToolPopover extends Component {
       cls: 'pfs-color-grid',
       attr: { role: 'group', 'aria-label': 'Color' },
     });
+    let customColor: HTMLInputElement | undefined;
     const updateColors = () => {
+      let preset = false;
       for (const button of palette.querySelectorAll('button')) {
-        button.setAttribute('aria-pressed', String(button.dataset.color === cssColor(color)));
+        const pressed = button.dataset.color === cssColor(color);
+        preset ||= pressed;
+        button.setAttribute('aria-pressed', String(pressed));
       }
+      customColor?.classList.toggle('is-custom', !preset);
+      customColor?.setAttribute('aria-pressed', String(!preset));
     };
     for (const [name, hex] of colors) {
       const b = palette.createEl('button', { cls: 'pfs-swatch', attr: { 'aria-label': name } });
@@ -120,6 +132,21 @@ export class ToolPopover extends Component {
         updatePreview();
       });
     }
+    customColor = customColorSwatch(palette, {
+      color,
+      palette: colors.map(([, hex]) => hex),
+      preview: (value) => {
+        color = value;
+        updatePreview();
+      },
+      pick: (value) => {
+        color = value;
+        options.changeColor(color);
+        updateColors();
+        updatePreview();
+      },
+    });
+    customColor.disabled = !!options.text?.disabled;
     updateColors();
     updatePreview();
     if (options.widths) {
@@ -146,6 +173,21 @@ export class ToolPopover extends Component {
           updatePreview();
         });
       }
+      const presets = options.widths.values;
+      customSizeInput(widths, {
+        value: width,
+        presets,
+        range: LINE_WIDTH_RANGE,
+        label: 'Custom thickness',
+        change: (value) => {
+          width = value;
+          options.widths!.change(value);
+          for (const item of widths.querySelectorAll('button')) {
+            item.setAttribute('aria-pressed', 'false');
+          }
+          updatePreview();
+        },
+      });
     }
     if (options.text) {
       const text = options.text;
@@ -180,7 +222,8 @@ export class ToolPopover extends Component {
         cls: 'pfs-text-sizes',
         attr: { role: 'group', 'aria-label': 'Text size' },
       });
-      for (const value of [10, 12, 14, 16, 18, 24, 32, 48]) {
+      const textSizes = [10, 12, 14, 16, 18, 24, 32, 48];
+      for (const value of textSizes) {
         const b = sizes.createEl('button', {
           text: String(value),
           attr: { 'aria-label': `${value} point text`, 'aria-pressed': String(size === value) },
@@ -192,8 +235,23 @@ export class ToolPopover extends Component {
           for (const item of sizes.querySelectorAll('button')) {
             item.setAttribute('aria-pressed', String(item === b));
           }
+          sizes.querySelector('.pfs-custom-size')?.classList.remove('is-custom');
         });
       }
+      customSizeInput(sizes, {
+        value: size,
+        presets: textSizes,
+        range: TEXT_SIZE_RANGE,
+        label: 'Custom text size',
+        disabled: !!text.disabled,
+        change: (value) => {
+          size = value;
+          text.change(font, size);
+          for (const item of sizes.querySelectorAll('button')) {
+            item.setAttribute('aria-pressed', 'false');
+          }
+        },
+      });
       el.createDiv({ cls: 'pfs-property-label', text: 'Alignment' });
       const alignment = el.createDiv({
         cls: 'pfs-alignment',

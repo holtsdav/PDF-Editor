@@ -274,7 +274,7 @@ async function choiceFont(
       ? base.decodeText().replace(/^[A-Z]{6}\+/, '')
       : StandardFonts.Helvetica;
   if (Object.values(StandardFonts).includes(standard as StandardFonts)) {
-    const font = await pdf.embedFont(standard as StandardFonts);
+    const font = await pdf.embedFont(standard);
     const supported = new Set(font.getCharacterSet());
     if (labels.every((label) => [...label].every((c) => supported.has(c.codePointAt(0)!)))) {
       return font;

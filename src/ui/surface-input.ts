@@ -73,7 +73,7 @@ export function bindSurfaceInput(scroller: HTMLElement, input: ZoomInput): () =>
   listen(
     win,
     'wheel',
-    ((raw) => {
+    (raw) => {
       const event = raw as WheelEvent;
       if (
         !(event.target instanceof win.Node) ||
@@ -110,7 +110,7 @@ export function bindSurfaceInput(scroller: HTMLElement, input: ZoomInput): () =>
       }
       stop(event);
       scrollHandoff(scroller, event.target, dx, dy, input.verticalBounds?.());
-    }) as EventListener,
+    },
     { capture: true, passive: false },
   );
   const touches = (event: TouchEvent) => {
@@ -125,7 +125,7 @@ export function bindSurfaceInput(scroller: HTMLElement, input: ZoomInput): () =>
   listen(
     scroller,
     'touchstart',
-    ((raw) => {
+    (raw) => {
       const event = raw as TouchEvent;
       if (event.touches.length !== 2 || !event.cancelable) {
         return;
@@ -136,13 +136,13 @@ export function bindSurfaceInput(scroller: HTMLElement, input: ZoomInput): () =>
       if (point.distance > 0) {
         pinch = { distance: point.distance };
       }
-    }) as EventListener,
+    },
     { capture: true, passive: false },
   );
   listen(
     scroller,
     'touchmove',
-    ((raw) => {
+    (raw) => {
       const event = raw as TouchEvent;
       if (!pinch || event.touches.length !== 2 || !event.cancelable) {
         return;
@@ -153,7 +153,7 @@ export function bindSurfaceInput(scroller: HTMLElement, input: ZoomInput): () =>
         input.zoom(point.distance / pinch.distance, point.x, point.y);
         pinch.distance = point.distance;
       }
-    }) as EventListener,
+    },
     { capture: true, passive: false },
   );
   const reset = () => {
@@ -165,11 +165,11 @@ export function bindSurfaceInput(scroller: HTMLElement, input: ZoomInput): () =>
   listen(scroller, 'touchend', reset);
   listen(scroller, 'touchcancel', reset);
   listen(win, 'blur', reset);
-  listen(win, 'keydown', ((raw) => {
+  listen(win, 'keydown', (raw) => {
     if ((raw as KeyboardEvent).key === 'Escape') {
       reset();
     }
-  }) as EventListener);
+  });
   return () => {
     reset();
     for (const dispose of events) {

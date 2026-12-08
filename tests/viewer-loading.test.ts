@@ -5,9 +5,11 @@ import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { JSDOM } from 'jsdom';
 import { PDFDocument } from 'pdf-lib';
 import { getDocument } from 'pdfjs-dist/legacy/build/pdf.mjs';
+import { installObsidianDom } from './fixtures/obsidian-dom.ts';
 
 // Exercise actual discovery and startup against DOM, deferring PDF/session I/O.
 const host = `
+  export const Platform = { isMacOS: false };
   export class Component {
     cleanups = []; registerEvent() {} register(fn) { this.cleanups.push(fn); }
     registerDomEvent(el, name, fn, options) { el.addEventListener(name, fn, options); this.register(() => el.removeEventListener(name, fn, options)); }
@@ -228,6 +230,7 @@ test('gesture zoom anchors the actual PDF point through quarter turns, app scale
 /** Provide a disposable native-host DOM and workspace events without performing session I/O. */
 function fixture() {
   const dom = new JSDOM('<body><main></main></body>', { pretendToBeVisual: true });
+  installObsidianDom(dom.window);
   const doc = dom.window.document;
   Object.assign(dom.window.HTMLElement.prototype, {
     createEl(
@@ -329,6 +332,7 @@ test('host insertion is discovered before the next paint; editor updates are ign
 test('new pop-out documents are observed and closing one disconnects its observer', async () => {
   const f = fixture();
   const popout = new JSDOM('<body></body>');
+  installObsidianDom(popout.window);
   let calls = 0;
   const stop = watchNativePdfs(f.app, () => {
     calls++;

@@ -277,7 +277,7 @@ export function readImages(pdf: PDFDocument): PdfImage[] {
       const image: PdfImage = {
         id,
         page: index + 1,
-        box: box.map((value) => (value as PDFNumber).asNumber()) as Rect,
+        box: box.map((value) => value.asNumber()) as Rect,
         ...(turn ? { rotation: turn as QuarterTurn } : {}),
         source,
         modified: text(dict, 'M') ?? pdfDate(new Date(0)),

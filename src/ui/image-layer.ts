@@ -45,7 +45,7 @@ export class ImageLayer {
     this.session = session;
     this.options = options;
     const doc = layer.ownerDocument;
-    this.element = doc.createElement('div');
+    this.element = doc.win.createDiv();
     this.element.className = 'pfs-images';
     layer.prepend(this.element);
     const listen = <K extends keyof HTMLElementEventMap>(
@@ -261,7 +261,7 @@ export class ImageLayer {
     viewport: NativePage['viewport'],
   ): HTMLElement {
     const [left, top, right, bottom] = screenRectangle(viewport, box);
-    const frame = doc.createElement('div');
+    const frame = doc.win.createDiv();
     frame.className = 'pfs-image';
     frame.dataset.imageId = image.id;
     const selected = this.options.selected() === image.id;
@@ -278,7 +278,7 @@ export class ImageLayer {
     // Page rotation turns the picture clockwise; its own quarter turns are counter-clockwise.
     const turn = ((((viewport.rotation ?? 0) - (image.rotation ?? 0)) % 360) + 360) % 360;
     const sideways = turn === 90 || turn === 270;
-    const picture = doc.createElement('img');
+    const picture = doc.win.createEl('img');
     picture.alt = '';
     picture.draggable = false;
     picture.src = this.options.url(image.source);
@@ -290,7 +290,7 @@ export class ImageLayer {
     frame.append(picture);
     if (selected && !image.locked) {
       for (const corner of ['nw', 'ne', 'sw', 'se'] as const) {
-        const handle = doc.createElement('div');
+        const handle = doc.win.createDiv();
         handle.className = `pfs-image-handle is-${corner}`;
         handle.dataset.corner = corner;
         frame.append(handle);

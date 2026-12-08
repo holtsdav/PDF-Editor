@@ -113,7 +113,7 @@ export class InkLayer extends Component {
     this.hint.hidden = true;
     // Live Preview can consume shortcuts before they reach a focused SVG group.
     // Keep one keyboard target per page, regardless of the number of strokes.
-    this.shortcutProxy = doc.createElement('textarea');
+    this.shortcutProxy = doc.win.createEl('textarea');
     this.shortcutProxy.className = 'pdf-form-studio-shortcut-proxy';
     this.shortcutProxy.readOnly = true;
     this.shortcutProxy.tabIndex = -1;

@@ -24,7 +24,7 @@ const MIN_INDEX_ENTRY_BYTES = 10;
 
 const classicSerialization = new WeakSet<PDFDocument>();
 const decoder = new TextDecoder('latin1');
-const yieldTick = () => new Promise<void>((resolve) => globalThis.setTimeout(resolve, 0));
+const yieldTick = () => new Promise<void>((resolve) => window.setTimeout(resolve, 0));
 
 type IndexEntry =
   | { kind: 'free'; generation: number }
@@ -3407,7 +3407,7 @@ async function loadRepairDocument(bytes: Uint8Array, repairAfter = -1): Promise<
       const rootKey = refKey(root.objectNumber, root.generationNumber);
       const rootError = parseErrors.get(rootKey);
       if (rootError !== undefined) {
-        throw rootError;
+        throw rootError instanceof Error ? rootError : new Error('Invalid PDF object.');
       }
       if (!latestOffsetByRef.has(rootKey)) {
         throw new Error('The PDF index points to a missing object that is still in use.');
@@ -3432,7 +3432,7 @@ async function loadRepairDocument(bytes: Uint8Array, repairAfter = -1): Promise<
       const key = refKey(ref.objectNumber, ref.generationNumber);
       const error = parseErrors.get(key);
       if (error !== undefined) {
-        throw error;
+        throw error instanceof Error ? error : new Error('Invalid PDF object.');
       }
       if (!latestOffsetByRef.has(key)) {
         throw new Error('The PDF index points to a missing object that is still in use.');

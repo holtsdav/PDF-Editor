@@ -105,7 +105,6 @@
   padding: 0;
   margin: -1px;
   overflow: hidden;
-  clip-path: inset(50%);
   white-space: nowrap;
 }
 .pdf-form-studio-layer {
@@ -374,8 +373,9 @@
 }
 
 /* A persistent editor lives beside the native viewer, outside its reload tree. */
-.pfs-integrated > :not(.pfs-surface) {
-  display: none !important;
+/* Doubled classes outrank the native viewer's own display rules without !important. */
+.pfs-integrated.pfs-integrated > :not(.pfs-surface):not(.pfs-surface) {
+  display: none;
 }
 .pfs-surface {
   display: flex;
@@ -401,8 +401,8 @@
 .pfs-surface > [hidden] {
   display: none;
 }
-.pdf-embed.pfs-integrated {
-  height: var(--pfs-embed-height, 1100px) !important;
+.pdf-embed.pfs-integrated.pfs-integrated {
+  height: var(--pfs-embed-height, 1100px);
   min-height: 240px;
 }
 .pdf-embed.pfs-integrated > .pfs-surface {
@@ -861,14 +861,15 @@
 }
 .pfs-color-grid {
   display: grid;
-  grid-template-columns: repeat(8, 1fr);
+  /* Eight colours and the custom colour picker on one row. */
+  grid-template-columns: repeat(auto-fill, minmax(24px, 1fr));
   gap: 4px;
 }
 .pfs-tool-popover .pfs-swatch {
   background: var(--swatch);
   padding: 4px;
-  width: 26px;
-  height: 26px;
+  width: 24px;
+  height: 24px;
   border: 2px solid transparent;
   border-radius: 50%;
   box-shadow: none;
@@ -1689,4 +1690,75 @@ button.pfs-mark-note.pfs-mark-ui:hover {
 .pfs-mark-delete.clickable-icon:hover {
   color: var(--text-error);
   background: rgb(var(--color-red-rgb) / 0.12);
+}
+
+/* Custom colour: a rainbow swatch that opens the system picker and then shows its colour. */
+input.pfs-custom-color {
+  appearance: none;
+  flex: none;
+  width: 18px;
+  height: 18px;
+  min-height: 0;
+  padding: 0;
+  border: 1px solid rgba(0, 0, 0, 0.3);
+  border-radius: 50%;
+  background: conic-gradient(#e53935, #fdd835, #43a047, #1e88e5, #8e24aa, #e53935);
+  box-shadow: none;
+  cursor: pointer;
+}
+input.pfs-custom-color::-webkit-color-swatch-wrapper {
+  padding: 0;
+}
+input.pfs-custom-color::-webkit-color-swatch {
+  border: 0;
+  border-radius: 50%;
+  opacity: 0;
+}
+input.pfs-custom-color.is-custom::-webkit-color-swatch {
+  opacity: 1;
+}
+input.pfs-custom-color.is-custom {
+  outline: 2px solid var(--interactive-accent);
+  outline-offset: 1px;
+}
+.pfs-tool-popover input.pfs-custom-color {
+  width: 24px;
+  height: 24px;
+}
+input.pfs-custom-color:disabled {
+  opacity: 0.4;
+  cursor: default;
+}
+.pfs-hidden-color-picker {
+  position: fixed;
+  top: 50%;
+  left: 50%;
+  width: 1px;
+  height: 1px;
+  opacity: 0;
+  pointer-events: none;
+}
+/* Custom size: a row under the preset sizes. */
+.pfs-custom-size {
+  grid-column: 1 / -1;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.pfs-custom-size input {
+  width: 72px;
+  height: 28px;
+  padding: 0 6px;
+  font-size: var(--font-ui-small);
+  font-variant-numeric: tabular-nums;
+}
+.pfs-custom-size.is-custom input {
+  border-color: var(--interactive-accent);
+}
+.pfs-custom-size.is-invalid input {
+  border-color: var(--text-error);
+}
+.pfs-custom-size-unit {
+  color: var(--text-muted);
+  font-size: var(--font-ui-smaller);
 }

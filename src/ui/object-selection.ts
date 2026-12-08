@@ -282,7 +282,7 @@ export class ObjectSelection extends Component {
   }
   private bind(page: NativePage): PageSelection {
     const doc = page.div.ownerDocument;
-    const overlay = doc.createElement('div');
+    const overlay = doc.win.createDiv();
     overlay.className = 'pfs-object-selection';
     overlay.hidden = true;
     overlay.setAttribute('aria-hidden', 'true');

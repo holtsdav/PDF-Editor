@@ -57,6 +57,8 @@ export function zoomPanWidth(contentWidth: number, viewWidth: number): number | 
 }
 
 export class PdfSurface extends Component {
+  /** The embed's inline height before the editor sized it. */
+  private nativeEmbedHeight?: string;
   private native: NativePdf;
   private sessions: VaultSessions;
   private app: App;
@@ -131,7 +133,7 @@ export class PdfSurface extends Component {
       void releaseSession();
     });
     const doc = native.element.ownerDocument;
-    this.root = doc.createElement('div');
+    this.root = doc.win.createDiv();
     this.root.className = 'pfs-surface';
     const applyToolbarOffset = () => {
       this.root.style.setProperty(
@@ -144,10 +146,7 @@ export class PdfSurface extends Component {
     applyToolbarOffset();
     this.register(sessions.subscribePreferences(applyToolbarOffset));
     if (native.embedHeight && native.embedHeight > 0) {
-      native.element.style.setProperty(
-        '--pfs-embed-height',
-        `${Math.max(240, native.embedHeight)}px`,
-      );
+      this.setEmbedHeight(`${Math.max(240, native.embedHeight)}px`);
     }
     labelOverlay(this.root, `Edit ${native.file.name}`);
     this.navigation = this.root.createDiv({ cls: 'pfs-navigation' });
@@ -237,7 +236,7 @@ export class PdfSurface extends Component {
     this.toolbarSpacer = this.root.createDiv({ cls: 'pfs-toolbar-spacer' });
     this.toolbarSpacer.hidden = true;
     this.lineButton = this.button(
-      doc.createElement('div'),
+      doc.win.createDiv(),
       'Detect answer lines in PDF',
       'scan-line',
       () => {
@@ -471,7 +470,10 @@ export class PdfSurface extends Component {
     }
   }
   private async open(): Promise<void> {
-    const [session, raw] = await Promise.all([this.sessions.get(this.file), loadPdfJs()]);
+    const [session, raw] = await Promise.all([
+      this.sessions.get(this.file),
+      loadPdfJs() as Promise<unknown>,
+    ]);
     if (this.closed) {
       return;
     }
@@ -536,14 +538,14 @@ export class PdfSurface extends Component {
         return;
       }
       const entries: PageEntry[] = [];
-      const fragment = this.root.ownerDocument.createDocumentFragment();
+      const fragment = this.root.ownerDocument.win.createFragment();
       // Only page metadata is loaded here. Canvas/text rendering is limited to the viewport.
       for (let number = 1; number <= pdf.numPages; number++) {
         const page = await pdf.getPage(number);
         if (this.closed || generation !== this.generation) {
           return;
         }
-        const div = this.root.ownerDocument.createElement('div');
+        const div = this.root.ownerDocument.win.createDiv();
         div.className = 'pfs-page';
         labelOverlay(div, `Page ${number}`);
         const canvas = div.createEl('canvas', {
@@ -623,9 +625,7 @@ export class PdfSurface extends Component {
       const pageHeight = page.height * Math.min(2, width / page.width);
       const chrome = this.root.offsetHeight - this.scroller.offsetHeight;
       const height = `${Math.ceil(pageHeight + 32 + chrome + 2)}px`;
-      if (this.native.element.style.getPropertyValue('--pfs-embed-height') !== height) {
-        this.native.element.style.setProperty('--pfs-embed-height', height);
-      }
+      this.setEmbedHeight(height);
     }
     let changed = false;
     for (const entry of this.entries) {
@@ -813,7 +813,7 @@ export class PdfSurface extends Component {
     }
     const entering = !this.floatingHost;
     if (!this.floatingHost) {
-      this.floatingHost = this.root.ownerDocument.createElement('div');
+      this.floatingHost = this.root.ownerDocument.win.createDiv();
       this.floatingHost.className = 'pfs-floating-toolbar';
       this.floatingHost.append(this.navigation, this.tools, this.searchRow);
       this.root.ownerDocument.body.append(this.floatingHost);
@@ -1131,7 +1131,7 @@ export class PdfSurface extends Component {
       2,
       Math.sqrt(10_000_000 / (viewport.width * viewport.height)),
     );
-    const canvas = doc.createElement('canvas');
+    const canvas = doc.win.createEl('canvas');
     canvas.className = 'pfs-page-canvas';
     canvas.setAttribute('aria-hidden', 'true');
     canvas.width = Math.ceil(viewport.width * ratio);
@@ -1387,7 +1387,7 @@ export class PdfSurface extends Component {
     const base = entry.page.getViewport({ scale: 1, rotation: 0 });
     const scale = Math.min(1.5, Math.sqrt(1_900_000 / (base.width * base.height)));
     const viewport = entry.page.getViewport({ scale, rotation: 0 });
-    const canvas = this.root.ownerDocument.createElement('canvas');
+    const canvas = this.root.ownerDocument.win.createEl('canvas');
     canvas.width = Math.ceil(viewport.width);
     canvas.height = Math.ceil(viewport.height);
     try {
@@ -1508,7 +1508,10 @@ export class PdfSurface extends Component {
     }
   }
   private async destination(value: string | unknown[]): Promise<void> {
-    const dest = typeof value === 'string' ? await this.pdf!.getDestination(value) : value;
+    const dest: unknown[] | null =
+      typeof value === 'string'
+        ? ((await this.pdf!.getDestination(value)) as unknown[] | null)
+        : value;
     if (!dest?.length) {
       return;
     }
@@ -1669,5 +1672,22 @@ export class PdfSurface extends Component {
     this.root.remove();
     this.native.element.classList.remove('pfs-integrated');
     this.native.element.style.removeProperty('--pfs-embed-height');
+    if (this.nativeEmbedHeight !== undefined) {
+      this.native.element.style.setProperty('height', this.nativeEmbedHeight);
+    }
+  }
+
+  /**
+   * Size an embed to the editor. Set inline (as Obsidian sizes embeds) so no stylesheet
+   * !important is needed; the embed's own inline height comes back when the editor closes.
+   */
+  private setEmbedHeight(height: string): void {
+    const style = this.native.element.style;
+    if (style.getPropertyValue('--pfs-embed-height') === height) {
+      return;
+    }
+    this.nativeEmbedHeight ??= style.getPropertyValue('height');
+    style.setProperty('--pfs-embed-height', height);
+    style.setProperty('height', height);
   }
 }

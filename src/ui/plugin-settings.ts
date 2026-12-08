@@ -284,7 +284,6 @@ export class PdfSettingsTab extends PluginSettingTab {
         setting.addSlider((slider) =>
           slider
             .setLimits(min, max, step)
-            .setDynamicTooltip()
             .setValue(this.sessions.preferences[key])
             .onChange((value) => this.savePreference(key, value)),
         );

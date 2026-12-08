@@ -1,4 +1,4 @@
-import { Component, Menu, Modal, Notice, Scope, setIcon, setTooltip } from 'obsidian';
+import { Component, Menu, Modal, Notice, Platform, Scope, setIcon, setTooltip } from 'obsidian';
 import type { App } from 'obsidian';
 import type { NativePage, NativePdf, EditorSurface } from '../compat/native-pdf';
 import { pdfRectangle, screenRectangle } from '../compat/native-pdf';
@@ -22,6 +22,7 @@ import { ToolPopover } from './tool-popover';
 import { ruledAnswerBlock } from '../pdf/ruled-text';
 import { labelOverlay } from './overlay-label';
 import { setAttr, setProp, setStyle, setText } from './dom';
+import { LINE_WIDTH_RANGE, customColorSwatch, customSizeInput, pickColor } from './custom-controls';
 import type { ChoiceField, ChoiceWidget } from '../pdf/choice-engine';
 import {
   NOTE_BUBBLE_PATH,
@@ -75,7 +76,7 @@ const colorsFor = (kind: MarkKind) =>
   kind === 'underline' || kind === 'strikeout' ? LINE_COLORS : MARK_COLORS;
 const MARK_UI = '.pfs-mark-ui';
 /** Key names as the platform shows them: Ctrl+Shift+Z on Windows/Linux, ⌘⇧Z on macOS. */
-const IS_MAC = typeof navigator !== 'undefined' && /Mac|iPhone|iPad/.test(navigator.platform);
+const IS_MAC = Platform.isMacOS;
 export function keys(combo: string): string {
   if (!IS_MAC) {
     return combo.replace('Mod', 'Ctrl');
@@ -127,12 +128,12 @@ type ContextTarget =
   | { kind: 'objects'; objects: PdfObject[] }
   | { kind: 'page' };
 function objectClipboardHtml(doc: Document, text: string, token: string): string {
-  const span = doc.createElement('span');
+  const span = doc.win.createSpan();
   span.dataset.pdfEditorObjects = token;
   span.textContent = text;
   // Semantic preformatting survives HTML clipboard transfer without inline CSS.
   // Nesting the span also preserves a leading newline when the HTML is parsed.
-  const pre = doc.createElement('pre');
+  const pre = doc.win.createEl('pre');
   pre.append(span);
   return pre.outerHTML;
 }
@@ -336,11 +337,11 @@ export class TextEditor extends Component {
     }
     this.register(usePdfFont(doc));
     native.element.classList.add('pdf-form-studio-view');
-    this.toolbar = doc.createElement('div');
+    this.toolbar = doc.win.createDiv();
     this.toolbar.className = 'pdf-form-studio-toolbar';
     this.toolbar.setAttribute('role', 'toolbar');
-    this.toolbar.setAttribute('aria-label', 'PDF editor');
-    setTooltip(this.toolbar, 'PDF editor', { classes: ['pfs-overlay-tooltip'] });
+    this.toolbar.setAttribute('aria-label', 'PDF Editor');
+    setTooltip(this.toolbar, 'PDF Editor', { classes: ['pfs-overlay-tooltip'] });
     const button = (
       parent: HTMLElement,
       label: string,
@@ -348,7 +349,7 @@ export class TextEditor extends Component {
       callback: () => void,
       tooltip = true,
     ): HTMLButtonElement => {
-      const element = doc.createElement('button');
+      const element = doc.win.createEl('button');
       element.type = 'button';
       element.className = 'clickable-icon pdf-form-studio-icon';
       setIcon(element, icon);
@@ -392,7 +393,7 @@ export class TextEditor extends Component {
       this.toolbar.createSpan({ cls: 'pfs-toolbar-separator', attr: { 'aria-hidden': 'true' } });
     separator();
     // Highlight the PDF text selected on the page, with a colour menu.
-    const highlightGroup = doc.createElement('div');
+    const highlightGroup = doc.win.createDiv();
     highlightGroup.className = 'pdf-form-studio-highlight-controls';
     highlightGroup.setAttribute('role', 'group');
     highlightGroup.setAttribute('aria-label', 'Highlight selected text');
@@ -439,7 +440,7 @@ export class TextEditor extends Component {
       doc.defaultView!.setTimeout(() => this.updateHighlightButton(), 0),
     );
     // Lists and indentation for the selected text box.
-    this.listGroup = doc.createElement('div');
+    this.listGroup = doc.win.createDiv();
     this.listGroup.className = 'pdf-form-studio-list-controls';
     // Its separator lives inside the group, so it disappears with it.
     this.listGroup.createSpan({ cls: 'pfs-toolbar-separator', attr: { 'aria-hidden': 'true' } });
@@ -476,7 +477,7 @@ export class TextEditor extends Component {
       element.addEventListener('mousedown', (event) => event.preventDefault());
     }
     separator();
-    this.editControls = doc.createElement('div');
+    this.editControls = doc.win.createDiv();
     this.editControls.className = 'pdf-form-studio-edit-controls';
     this.toolbar.append(this.editControls);
     this.propertiesButton = button(this.editControls, 'Properties', 'sliders-horizontal', () =>
@@ -524,13 +525,13 @@ export class TextEditor extends Component {
     );
     this.undoButton.setAttribute('aria-keyshortcuts', 'Meta+Z Control+Z');
     this.redoButton.setAttribute('aria-keyshortcuts', 'Meta+Shift+Z Control+Shift+Z');
-    this.status = doc.createElement('span');
+    this.status = doc.win.createSpan();
     this.status.className = 'pdf-form-studio-status';
     this.status.setAttribute('role', 'status');
     this.toolbar.append(this.status);
     const more = button(this.toolbar, 'More options', 'ellipsis', () => this.openMenu(more));
     more.classList.add('pfs-more-button');
-    this.message = doc.createElement('div');
+    this.message = doc.win.createDiv();
     this.message.className = 'pdf-form-studio-message';
     this.message.setAttribute('role', 'status');
     this.mountToolbar();
@@ -918,7 +919,7 @@ export class TextEditor extends Component {
           return;
         }
         try {
-          const token = globalThis.crypto.randomUUID();
+          const token = crypto.randomUUID();
           const data = this.session.copyObjects(objects);
           const text =
             data
@@ -1388,7 +1389,7 @@ export class TextEditor extends Component {
     if (this.isTextTarget(target)) {
       // Settings inputs keep native keyboard editing/copy, even while their PDF object scope is active.
       if (
-        target instanceof this.native.element.ownerDocument.defaultView!.Element &&
+        target.instanceOf(this.native.element.ownerDocument.defaultView!.Element) &&
         this.ownsControl(target)
       ) {
         return [];
@@ -1530,7 +1531,7 @@ export class TextEditor extends Component {
             .map((item) => item.value)
             .join('\n') || 'PDF Editor elements';
         const copy: ObjectCopy = {
-          token: globalThis.crypto.randomUUID(),
+          token: crypto.randomUUID(),
           objects: data,
           text,
           custom: false,
@@ -2395,7 +2396,7 @@ export class TextEditor extends Component {
       );
       this.status.removeAttribute('aria-label');
       this.status.dataset.state = session?.status;
-      const accessible = this.status.ownerDocument.createElement('span');
+      const accessible = this.status.ownerDocument.win.createSpan();
       accessible.className = 'pdf-form-studio-sr-only';
       accessible.textContent = status;
       this.status.append(accessible);
@@ -2662,7 +2663,7 @@ export class TextEditor extends Component {
     for (const page of pages) {
       let entry = this.layers.get(page.div);
       if (!entry) {
-        const layer = page.div.ownerDocument.createElement('div');
+        const layer = page.div.ownerDocument.win.createDiv();
         layer.className = 'pdf-form-studio-layer';
         layer.tabIndex = -1;
         page.div.append(layer);
@@ -3091,7 +3092,7 @@ export class TextEditor extends Component {
       return;
     }
     const doc = anchor.ownerDocument;
-    const menu = doc.createElement('div');
+    const menu = doc.win.createDiv();
     menu.className = 'pfs-highlight-colors pfs-mark-ui';
     menu.setAttribute('role', 'menu');
     menu.setAttribute('aria-label', 'Highlight color');
@@ -3107,7 +3108,7 @@ export class TextEditor extends Component {
       });
       for (const { name, color } of colors) {
         const current = line ? this.lineColor : this.markColor;
-        const swatch = doc.createElement('button');
+        const swatch = doc.win.createEl('button');
         swatch.type = 'button';
         swatch.className = line ? 'pfs-mark-swatch is-line' : 'pfs-mark-swatch';
         swatch.setAttribute('role', 'menuitemradio');
@@ -3130,6 +3131,22 @@ export class TextEditor extends Component {
         });
         row.append(swatch);
       }
+      const custom = customColorSwatch(row, {
+        color: line ? this.lineColor : this.markColor,
+        palette: colors.map(({ color }) => cssColor(color)),
+        cls: line ? 'is-line' : undefined,
+        pick: (color) => {
+          this.closeHighlightColors();
+          if (line) {
+            this.lineColor = color;
+            return;
+          }
+          this.markColor = color;
+          this.highlightSelection('color');
+        },
+      });
+      // Keep the PDF text selection for the highlight while the picker is open.
+      custom.addEventListener('pointerdown', () => this.capturePressedSelection());
     }
     const box = anchor.getBoundingClientRect();
     const view = doc.defaultView!;
@@ -3248,12 +3265,12 @@ export class TextEditor extends Component {
       highlighted ? 'Remove highlight from selected text' : 'Highlight selected text',
     );
     this.hideSelectionBar();
-    const bar = doc.createElement('div');
+    const bar = doc.win.createDiv();
     bar.className = 'pfs-selection-bar pfs-mark-ui';
     bar.setAttribute('role', 'toolbar');
     bar.setAttribute('aria-label', 'Highlight selected text');
     for (const { name, color } of MARK_COLORS) {
-      const swatch = doc.createElement('button');
+      const swatch = doc.win.createEl('button');
       swatch.type = 'button';
       swatch.className = 'pfs-mark-swatch';
       swatch.style.backgroundColor = cssColor(color);
@@ -3268,10 +3285,19 @@ export class TextEditor extends Component {
       });
       bar.append(swatch);
     }
+    // The selection was captured when the bar opened, so the picker may take focus.
+    customColorSwatch(bar, {
+      color: this.markColor,
+      palette: MARK_COLORS.map(({ color }) => cssColor(color)),
+      pick: (color) => {
+        this.markColor = color;
+        this.createHighlights(quads, 'color');
+      },
+    });
     const divider = () =>
       bar.createSpan({ cls: 'pfs-bar-separator', attr: { 'aria-hidden': 'true' } });
     divider();
-    const comment = doc.createElement('button');
+    const comment = doc.win.createEl('button');
     comment.type = 'button';
     comment.className = 'clickable-icon pfs-mark-comment-button';
     setIcon(comment, 'message-square-plus');
@@ -3283,7 +3309,7 @@ export class TextEditor extends Component {
       ['underline', 'underline', 'Underline'],
       ['strikeout', 'strikethrough', 'Strike through'],
     ] as const) {
-      const line = doc.createElement('button');
+      const line = doc.win.createEl('button');
       line.type = 'button';
       line.className = `clickable-icon pfs-mark-${kind}-button`;
       setIcon(line, icon);
@@ -3297,7 +3323,7 @@ export class TextEditor extends Component {
         ([entry, rects]) => this.session!.highlightsAt(entry.page.number, rects).length,
       )
     ) {
-      const remove = doc.createElement('button');
+      const remove = doc.win.createEl('button');
       remove.type = 'button';
       remove.className = 'clickable-icon pfs-mark-remove-button';
       divider();
@@ -3472,15 +3498,13 @@ export class TextEditor extends Component {
         !entry ||
         !this.session ||
         !this.loaded ||
-        !(target instanceof div.ownerDocument.defaultView!.Element)
+        !target?.instanceOf(div.ownerDocument.defaultView!.Element)
       ) {
         return;
       }
       // Typing keeps the native spelling/clipboard menu; selected PDF text keeps
       // Obsidian's (and PDF++'s) menu for copying text and links.
-      const typing = target.closest(
-        'input, textarea, [contenteditable="true"]',
-      ) as HTMLInputElement | null;
+      const typing = target.closest<HTMLInputElement>('input, textarea, [contenteditable="true"]');
       if (
         (typing && !typing.readOnly) ||
         target.closest('.pfs-choice') ||
@@ -3690,11 +3714,31 @@ export class TextEditor extends Component {
       }
       next('color');
       label('Color');
-      for (const { name, color } of colorsFor(mark.kind)) {
+      const palette = colorsFor(mark.kind);
+      for (const { name, color } of palette) {
         add(name, 'palette', () => session.updateMark(mark.id, { color }), {
           checked: color.every((value, index) => Math.abs(value - mark.color[index]!) < 0.01),
         });
       }
+      add(
+        'Custom color…',
+        'pipette',
+        () =>
+          pickColor(entry.layer.ownerDocument, mark.color, (color) => {
+            try {
+              session.updateMark(mark.id, { color });
+              this.scheduleSave();
+              this.refresh();
+            } catch (error) {
+              this.showError(error);
+            }
+          }),
+        {
+          checked: !palette.some(({ color }) =>
+            color.every((value, index) => Math.abs(value - mark.color[index]!) < 0.01),
+          ),
+        },
+      );
       if (isTextMark(mark.kind) && !mark.foreign) {
         next('edit');
         for (const [kind, title, icon] of [
@@ -3893,7 +3937,7 @@ export class TextEditor extends Component {
   private screenItems(entry: PageLayer, objects: PdfObject[]) {
     return this.session!.objectRects(objects).map(({ object, rect }) => ({
       object,
-      box: screenRectangle(entry.page.viewport, rect) as Rect,
+      box: screenRectangle(entry.page.viewport, rect),
     }));
   }
 
@@ -4001,7 +4045,7 @@ export class TextEditor extends Component {
         .map((item) => item.value)
         .join('\n') || 'PDF Editor elements';
     const copy: ObjectCopy = {
-      token: globalThis.crypto.randomUUID(),
+      token: crypto.randomUUID(),
       objects: data,
       text,
       custom: false,
@@ -4258,7 +4302,7 @@ export class TextEditor extends Component {
     if (
       target instanceof view.Element &&
       target.closest('input, textarea, select, [contenteditable="true"]') &&
-      !(target instanceof view.HTMLInputElement && target.readOnly)
+      !(target.instanceOf(view.HTMLInputElement) && target.readOnly)
     ) {
       return false;
     }
@@ -4448,7 +4492,7 @@ export class TextEditor extends Component {
     }
     const view = this.native.element.ownerDocument.defaultView!;
     const bitmap = await view.createImageBitmap(blob);
-    const canvas = this.native.element.ownerDocument.createElement('canvas');
+    const canvas = this.native.element.ownerDocument.win.createEl('canvas');
     canvas.width = bitmap.width;
     canvas.height = bitmap.height;
     canvas.getContext('2d')!.drawImage(bitmap, 0, 0);
@@ -4488,7 +4532,7 @@ export class TextEditor extends Component {
 
   private chooseImageFile(target?: { page: number; at: Point }): void {
     const guard = this.pasteGuard(false);
-    const input = this.native.element.ownerDocument.createElement('input');
+    const input = this.native.element.ownerDocument.win.createEl('input');
     input.type = 'file';
     input.accept = 'image/*';
     input.addEventListener('change', () => {
@@ -4674,7 +4718,7 @@ export class TextEditor extends Component {
       return;
     }
     const doc = anchor.ownerDocument;
-    const menu = doc.createElement('div');
+    const menu = doc.win.createDiv();
     // Same look as the pen and highlighter options.
     menu.className = 'pfs-tool-popover pfs-shape-menu pfs-mark-ui';
     menu.setAttribute('role', 'dialog');
@@ -4759,6 +4803,17 @@ export class TextEditor extends Component {
       element.style.setProperty('--swatch', cssColor(color));
       setIcon(element.createSpan({ cls: 'pfs-swatch-check' }), 'check');
     }
+    customColorSwatch(colors, {
+      color: this.shapeStyle.color,
+      palette: SHAPE_COLORS.map(({ color }) => cssColor(color)),
+      pick: (color) => {
+        this.shapeStyle = { ...this.shapeStyle, color };
+        const shape = selected();
+        restyle({ color, ...(shape?.fill ? { fill: color } : {}) });
+        this.closeShapeMenu();
+        this.toggleShapeMenu(anchor);
+      },
+    });
     const widths = section('Thickness', 'pfs-widths');
     for (const width of SHAPE_WIDTHS) {
       const element = choice(
@@ -4775,6 +4830,18 @@ export class TextEditor extends Component {
       stroke.style.height = `${width}px`;
       element.createSpan({ text: `${width} pt` });
     }
+    customSizeInput(widths, {
+      value: this.shapeStyle.width,
+      presets: SHAPE_WIDTHS,
+      range: LINE_WIDTH_RANGE,
+      label: 'Custom thickness',
+      change: (width) => {
+        this.shapeStyle = { ...this.shapeStyle, width };
+        restyle({ width });
+        this.closeShapeMenu();
+        this.toggleShapeMenu(anchor);
+      },
+    });
     const box = anchor.getBoundingClientRect();
     const view = doc.defaultView!;
     menu.style.left = `${Math.max(8, Math.min(box.left - 120, view.innerWidth - 288))}px`;
@@ -4812,12 +4879,12 @@ export class TextEditor extends Component {
   /** Paint this page's highlights and notes; the background render omits them. */
   private refreshMarks(entry: PageLayer): void {
     const doc = entry.layer.ownerDocument;
-    const elements = (entry.marks ??= new Map());
+    const elements = (entry.marks ??= new Map<string, HTMLElement>());
     const marks = (this.session?.snapshot.marks ?? []).filter(
       (mark) => mark.page === entry.page.number,
     );
     const ids = new Set(marks.map((mark) => mark.id));
-    const badges = (entry.badges ??= new Map());
+    const badges = (entry.badges ??= new Map<string, HTMLElement>());
     for (const [id, element] of elements) {
       if (!ids.has(id)) {
         element.remove();
@@ -4831,7 +4898,7 @@ export class TextEditor extends Component {
     const pageDiv = entry.page.div;
     let highlights = entry.highlights;
     if (!highlights || highlights.parentElement !== pageDiv) {
-      highlights ??= doc.createElement('div');
+      highlights ??= doc.win.createDiv();
       highlights.className = 'pfs-highlights';
       pageDiv.insertBefore(
         highlights,
@@ -4854,7 +4921,7 @@ export class TextEditor extends Component {
       ]);
       let element = elements.get(mark.id);
       if (!element) {
-        element = mark.kind === 'note' ? doc.createElement('button') : doc.createElement('div');
+        element = mark.kind === 'note' ? doc.win.createEl('button') : doc.win.createDiv();
         element.dataset.markId = mark.id;
         if (mark.kind === 'note') {
           entry.layer.prepend(element);
@@ -4888,13 +4955,13 @@ export class TextEditor extends Component {
           height: `${bottom - top}px`,
         });
         // The same comment bubble the saved PDF draws.
-        const svg = doc.createElementNS('http://www.w3.org/2000/svg', 'svg');
+        const svg = doc.win.createSvg('svg');
         svg.setAttribute('viewBox', '0 0 20 20');
-        const bubble = doc.createElementNS('http://www.w3.org/2000/svg', 'path');
+        const bubble = doc.win.createSvg('path');
         bubble.setAttribute('d', NOTE_BUBBLE_PATH);
         bubble.setAttribute('fill', color);
         bubble.setAttribute('class', 'pfs-note-bubble');
-        const lines = doc.createElementNS('http://www.w3.org/2000/svg', 'path');
+        const lines = doc.win.createSvg('path');
         lines.setAttribute('d', 'M5 7h10M5 10.5h7');
         lines.setAttribute('class', 'pfs-note-lines');
         svg.append(bubble, lines);
@@ -4912,7 +4979,7 @@ export class TextEditor extends Component {
           area = [quad[0], y - width / 2, quad[2], y + width / 2];
         }
         const [left, top, right, bottom] = screenRectangle(viewport, area);
-        const band = doc.createElement('div');
+        const band = doc.win.createDiv();
         band.className = 'pfs-mark-quad';
         Object.assign(band.style, {
           left: `${left}px`,
@@ -4927,7 +4994,7 @@ export class TextEditor extends Component {
       }
       if (mark.comment) {
         const [, top, right] = screenRectangle(viewport, mark.quads[0]!);
-        const badge = doc.createElement('button');
+        const badge = doc.win.createEl('button');
         badge.type = 'button';
         badge.className = 'pfs-mark-badge pfs-mark-ui';
         badge.style.left = `${right - 6}px`;
@@ -4968,7 +5035,7 @@ export class TextEditor extends Component {
       return;
     }
     const doc = entry.layer.ownerDocument;
-    const element = doc.createElement('div');
+    const element = doc.win.createDiv();
     element.className = 'pfs-mark-popover pfs-mark-ui';
     element.setAttribute('role', 'dialog');
     element.setAttribute('aria-label', mark.kind === 'note' ? 'Note' : 'Comment');
@@ -4986,12 +5053,12 @@ export class TextEditor extends Component {
         : '';
     const who = mark.foreign ? mark.author || 'Made in another app' : '';
     if (who || when) {
-      const meta = doc.createElement('div');
+      const meta = doc.win.createDiv();
       meta.className = 'pfs-mark-meta';
       meta.textContent = [who && mark.author ? `By ${who}` : who, when].filter(Boolean).join(' · ');
       element.append(meta);
     }
-    const textarea = doc.createElement('textarea');
+    const textarea = doc.win.createEl('textarea');
     textarea.className = 'pfs-mark-text';
     textarea.placeholder = 'Add a comment…';
     textarea.value = mark.comment;
@@ -5004,10 +5071,10 @@ export class TextEditor extends Component {
         this.showError(error);
       }
     });
-    const row = doc.createElement('div');
+    const row = doc.win.createDiv();
     row.className = 'pfs-mark-row';
     for (const { name, color } of colorsFor(mark.kind)) {
-      const swatch = doc.createElement('button');
+      const swatch = doc.win.createEl('button');
       swatch.type = 'button';
       swatch.className = 'pfs-mark-swatch';
       swatch.style.backgroundColor = cssColor(color);
@@ -5027,10 +5094,27 @@ export class TextEditor extends Component {
       });
       row.append(swatch);
     }
-    const spacer = doc.createElement('span');
+    customColorSwatch(row, {
+      color: mark.color,
+      palette: colorsFor(mark.kind).map(({ color }) => cssColor(color)),
+      pick: (color) => {
+        try {
+          this.session!.updateMark(id, { color });
+          if (mark.kind === 'highlight') {
+            this.markColor = color;
+          } else if (mark.kind !== 'note') {
+            this.lineColor = color;
+          }
+          this.scheduleSave();
+        } catch (error) {
+          this.showError(error);
+        }
+      },
+    });
+    const spacer = doc.win.createSpan();
     spacer.className = 'pfs-mark-spacer';
     row.append(spacer);
-    const remove = doc.createElement('button');
+    const remove = doc.win.createEl('button');
     remove.type = 'button';
     remove.className = 'clickable-icon pfs-mark-delete';
     setIcon(remove, 'trash-2');
@@ -5052,7 +5136,7 @@ export class TextEditor extends Component {
       }
       this.closeMarkPopover();
     });
-    const done = doc.createElement('button');
+    const done = doc.win.createEl('button');
     done.type = 'button';
     done.className = 'clickable-icon pfs-mark-done';
     setIcon(done, 'check');
@@ -5100,7 +5184,7 @@ export class TextEditor extends Component {
   /** Paint checkboxes, radio buttons, dropdowns and list boxes for one page. */
   private refreshChoices(entry: PageLayer): void {
     const session = this.session;
-    const controls = (entry.choices ??= new Map());
+    const controls = (entry.choices ??= new Map<string, ChoiceControl>());
     const widgets = (session?.snapshot.choices ?? [])
       .filter((field) => !field.readOnly)
       .flatMap((field) =>
@@ -5147,7 +5231,7 @@ export class TextEditor extends Component {
     const kind = field()?.kind;
     let control: ChoiceControl;
     if (kind === 'checkbox' || kind === 'radio') {
-      const button = doc.createElement('button');
+      const button = doc.win.createEl('button');
       button.type = 'button';
       button.className = `pfs-choice pfs-choice-${kind}`;
       button.setAttribute('role', kind);
@@ -5164,9 +5248,9 @@ export class TextEditor extends Component {
       });
       control = { frame: button };
     } else {
-      const frame = doc.createElement('div');
+      const frame = doc.win.createDiv();
       frame.className = `pfs-choice pfs-choice-${kind ?? 'dropdown'}`;
-      const select = doc.createElement('select');
+      const select = doc.win.createEl('select');
       select.className = 'pfs-choice-select';
       select.addEventListener('change', () => apply(select.value));
       frame.append(select);
@@ -5246,7 +5330,7 @@ export class TextEditor extends Component {
     if (select.dataset.options !== signature) {
       select.replaceChildren(
         ...options.map(({ value, label }) => {
-          const option = select.ownerDocument.createElement('option');
+          const option = select.ownerDocument.win.createEl('option');
           option.value = value;
           option.textContent = label;
           return option;
@@ -5361,12 +5445,12 @@ export class TextEditor extends Component {
 
   private mountField(entry: PageLayer, field: TextField, key: string): void {
     const doc = entry.layer.ownerDocument;
-    const frame = doc.createElement('div');
+    const frame = doc.win.createDiv();
     frame.className = 'pdf-form-studio-box';
     frame.classList.toggle('is-added', field.owned);
     frame.classList.toggle('is-form-field', !field.owned);
     const input =
-      field.owned || field.multiline ? doc.createElement('textarea') : doc.createElement('input');
+      field.owned || field.multiline ? doc.win.createEl('textarea') : doc.win.createEl('input');
     const control: FieldControl = { frame, input };
     if (input instanceof doc.defaultView!.HTMLInputElement) {
       input.type = 'text';
@@ -5476,7 +5560,7 @@ export class TextEditor extends Component {
       return this.measure;
     }
     this.measure?.parentElement?.remove();
-    const host = doc.createElement('div');
+    const host = doc.win.createDiv();
     host.setAttribute('aria-hidden', 'true');
     Object.assign(host.style, {
       position: 'fixed',
@@ -5489,7 +5573,7 @@ export class TextEditor extends Component {
       pointerEvents: 'none',
       contain: 'strict',
     });
-    const measure = doc.createElement('textarea');
+    const measure = doc.win.createEl('textarea');
     measure.tabIndex = -1;
     Object.assign(measure.style, { position: 'absolute', left: '0', top: '0' });
     host.append(measure);
@@ -5611,7 +5695,7 @@ export class TextEditor extends Component {
     frame.setAttribute('role', 'group');
     // Live Preview does not reliably deliver Cmd shortcuts to a focused div.
     // A read-only input receives them without entering answer-text editing.
-    const shortcutProxy = doc.createElement('textarea');
+    const shortcutProxy = doc.win.createEl('textarea');
     shortcutProxy.className = 'pdf-form-studio-shortcut-proxy';
     shortcutProxy.readOnly = true;
     shortcutProxy.tabIndex = -1;
@@ -5635,7 +5719,7 @@ export class TextEditor extends Component {
       nw: 'top left',
     };
     for (const handle of (owned ? Object.keys(labels) : []) as ResizeHandle[]) {
-      const button = doc.createElement('button');
+      const button = doc.win.createEl('button');
       button.type = 'button';
       button.tabIndex = -1;
       button.className = 'pdf-form-studio-handle';
@@ -5644,7 +5728,7 @@ export class TextEditor extends Component {
       frame.append(button);
     }
     for (const edge of owned ? ['n', 'e', 's', 'w'] : []) {
-      const border = doc.createElement('div');
+      const border = doc.win.createDiv();
       border.className = 'pdf-form-studio-move-edge';
       border.dataset.edge = edge;
       border.setAttribute('aria-hidden', 'true');
@@ -6018,7 +6102,7 @@ export class TextEditor extends Component {
         return;
       }
       if (!preview) {
-        preview = entry.layer.ownerDocument.createElement('div');
+        preview = entry.layer.ownerDocument.win.createDiv();
         preview.className = 'pdf-form-studio-placement';
         entry.layer.append(preview);
       }

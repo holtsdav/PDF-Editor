@@ -258,7 +258,7 @@ export class TextSession {
   private interactions = new InteractionGate();
   private activeGestures = 0;
   private autosaveViews: ((error: unknown) => void)[] = [];
-  private autosaveTimer?: ReturnType<typeof globalThis.setTimeout>;
+  private autosaveTimer?: number;
   private autosavePending = false;
   private autosaveDelayMs = AUTOSAVE_IDLE_MS;
   private autosaveCheckpointMs = AUTOSAVE_CHECKPOINT_MS;
@@ -880,11 +880,11 @@ export class TextSession {
     const width = spacedWidth(
       character,
       (part) =>
-        (font!
+        (font
           .layout(part, { liga: false, clig: false, kern: false })
           .glyphs.reduce((sum, glyph) => sum + glyph.advanceWidth, 0) *
           field.fontSize) /
-        font!.unitsPerEm,
+        font.unitsPerEm,
       field.letterSpacing,
     );
     return [Math.max(0.1, width) + 2, field.fontSize * (field.lineSpacing ?? 1.2) + 2];
@@ -980,7 +980,7 @@ export class TextSession {
     ) {
       throw new Error('Invalid text box geometry. Keep the box inside its PDF page.');
     }
-    const name = FIELD_PREFIX + globalThis.crypto.randomUUID();
+    const name = FIELD_PREFIX + crypto.randomUUID();
     const added: AddedField = {
       name,
       page,
@@ -1596,7 +1596,7 @@ export class TextSession {
     const created: PdfObject[] = [];
     for (const item of copied) {
       if (item.kind === 'text') {
-        const name = FIELD_PREFIX + globalThis.crypto.randomUUID();
+        const name = FIELD_PREFIX + crypto.randomUUID();
         const rect: Rect = [
           item.rect[0] + dx,
           item.rect[1] + dy,
@@ -1641,7 +1641,7 @@ export class TextSession {
       } else if (item.kind === 'shape') {
         const shape: PdfShape = {
           ...shiftShape(item.shape, dx, dy),
-          id: SHAPE_PREFIX + globalThis.crypto.randomUUID(),
+          id: SHAPE_PREFIX + crypto.randomUUID(),
           page: item.page,
           modified: pdfDate(),
         };
@@ -1652,7 +1652,7 @@ export class TextSession {
         const box = item.image.box;
         const image: PdfImage = {
           ...structuredClone(item.image),
-          id: IMAGE_PREFIX + globalThis.crypto.randomUUID(),
+          id: IMAGE_PREFIX + crypto.randomUUID(),
           page: item.page,
           box: [box[0] + dx, box[1] + dy, box[2] + dx, box[3] + dy],
           modified: pdfDate(),
@@ -1661,7 +1661,7 @@ export class TextSession {
         (this.changes.images ??= new Map()).set(image.id, structuredClone(image));
         created.push({ kind: 'image', id: image.id });
       } else {
-        const id = INK_PREFIX + globalThis.crypto.randomUUID();
+        const id = INK_PREFIX + crypto.randomUUID();
         const bounds = this.snapshot.pages[item.page - 1]!;
         const points = item.points.map<Point>(([x, y]) => [x + dx, y + dy]);
         const stroke: InkStroke = {
@@ -1843,7 +1843,7 @@ export class TextSession {
       throw new Error('The drawing page does not exist.');
     }
     const stroke: InkStroke = {
-      id: INK_PREFIX + globalThis.crypto.randomUUID(),
+      id: INK_PREFIX + crypto.randomUUID(),
       page,
       kind,
       points: points.map((point) => [...point]),
@@ -2051,7 +2051,7 @@ export class TextSession {
 
   private clearAutosaveTimer(): void {
     if (this.autosaveTimer !== undefined) {
-      globalThis.clearTimeout(this.autosaveTimer);
+      window.clearTimeout(this.autosaveTimer);
       this.autosaveTimer = undefined;
     }
   }
@@ -2146,7 +2146,7 @@ export class TextSession {
     if (this.writing && !this.waitingForInteraction) {
       return;
     }
-    this.autosaveTimer = globalThis.setTimeout(() => {
+    this.autosaveTimer = window.setTimeout(() => {
       this.autosaveTimer = undefined;
       if (!this.dirty || this.conflicted || this.replacing || this.activeGestures > 0) {
         return;

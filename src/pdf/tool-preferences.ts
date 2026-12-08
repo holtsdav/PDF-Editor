@@ -84,8 +84,9 @@ export function loadToolPreferences(value: unknown): ToolPreferences {
     if (
       typeof n === 'number' &&
       Number.isFinite(n) &&
-      n >= 1 &&
-      n <= (key === 'fontSize' ? 96 : 30)
+      // Same ranges as the custom size fields (text 1–200 pt, lines 0.5–50 pt).
+      n >= (key === 'fontSize' ? 1 : 0.5) &&
+      n <= (key === 'fontSize' ? 200 : 50)
     ) {
       result[key] = n;
     }

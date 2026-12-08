@@ -7,6 +7,7 @@ import { JSDOM } from 'jsdom';
 import { PDFDocument, StandardFonts } from 'pdf-lib';
 import { TextSession } from '../src/pdf/text-session.ts';
 import type * as ViewModule from '../src/ui/annotation-view.ts';
+import { installObsidianDom } from './fixtures/obsidian-dom.ts';
 
 // Real view and export code; only Obsidian's host API is mocked (PDF.js is the real one).
 await mkdir(new URL('../tmp/ui-tests/', import.meta.url), { recursive: true });
@@ -21,6 +22,7 @@ await writeFile(
   export const loadPdfJs = async () => ({ getDocument });
   export const normalizePath = (path) => path.replace(/\\/+/g, '/');
   export function setIcon(el) { el.append(el.ownerDocument.createElementNS('http://www.w3.org/2000/svg', 'svg')); }
+  export const Platform = { isMacOS: false };
   export function setTooltip(el, text) { el.setAttribute('aria-label', text); }
   export class ItemView {
     constructor(leaf) { this.leaf = leaf; this.app = leaf.app; this.contentEl = leaf.doc.createElement('div'); this.events = []; }
@@ -99,6 +101,7 @@ async function fixture() {
   await session.save();
 
   const dom = new JSDOM('<body></body>');
+  installObsidianDom(dom.window);
   const doc = dom.window.document;
   // The view schedules renders on the window, as in Obsidian.
   Object.assign(globalThis, { window: dom.window });

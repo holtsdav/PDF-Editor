@@ -7,6 +7,8 @@ import type { PdfSettingsTab as SettingsTab } from '../src/ui/plugin-settings.ts
 import type { App, Plugin } from 'obsidian';
 import type { VaultSessions } from '../src/pdf/vault-sessions.ts';
 import { loadSavedPreferences, loadToolPreferences } from '../src/pdf/tool-preferences.ts';
+import { TEXT_SIZE_RANGE, parseSize } from '../src/ui/custom-sizes.ts';
+import { installObsidianDom } from './fixtures/obsidian-dom.ts';
 
 const built = await build({
   entryPoints: ['src/ui/plugin-settings.ts'],
@@ -92,6 +94,7 @@ interface Row {
 }
 function fixture() {
   const dom = new JSDOM('<body></body>');
+  installObsidianDom(dom.window);
   const doc = dom.window.document;
   Object.assign(dom.window.HTMLElement.prototype, {
     createEl(this: HTMLElement, tag: string, options: { text?: string; cls?: string } = {}) {
@@ -411,4 +414,11 @@ test('PDFs keep the native viewer by default and the editor default persists whe
   assert.equal(loadSavedPreferences({ backups: {} }).openInEditor, true);
   assert.equal(loadSavedPreferences({ preferences: { fontSize: 16 } }).openInEditor, true);
   assert.equal(loadSavedPreferences({ preferences: { openInEditor: false } }).openInEditor, false);
+  // Custom sizes persist within the ranges the custom size fields accept.
+  const sized = loadToolPreferences({ fontSize: 150, penWidth: 0.5, markerWidth: 60 });
+  assert.deepEqual([sized.fontSize, sized.penWidth, sized.markerWidth], [150, 0.5, 14]);
+  assert.deepEqual(
+    ['7,5', '.5', '0.25', '12pt', '201'].map((value) => parseSize(value, TEXT_SIZE_RANGE)),
+    [7.5, undefined, undefined, undefined, undefined],
+  );
 });

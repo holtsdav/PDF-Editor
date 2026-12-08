@@ -426,7 +426,7 @@ export class ShapeLayer {
     if (force || signature !== this.signature) {
       this.signature = signature;
       this.svg.dataset.tool = this.options.tool();
-      const fragment = doc.createDocumentFragment();
+      const fragment = doc.win.createFragment();
       for (const shape of shapes) {
         if (shape.id === moving) {
           continue;
@@ -446,7 +446,7 @@ export class ShapeLayer {
       }
       return;
     }
-    const fragment = doc.createDocumentFragment();
+    const fragment = doc.win.createFragment();
     const original = moving && shapes.find((shape) => shape.id === moving);
     if (original) {
       const shape = this.transformed(original, gesture);

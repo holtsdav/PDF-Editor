@@ -17,6 +17,7 @@ import { orphanForms } from './fixtures/orphan-forms.ts';
 import { png } from './fixtures/pictures.ts';
 import { getDocument, OPS } from 'pdfjs-dist/legacy/build/pdf.mjs';
 import { bindSurfaceInput } from '../src/ui/surface-input.ts';
+import { installObsidianDom } from './fixtures/obsidian-dom.ts';
 
 // Exercise the actual editor and pointer handlers; only the host API/layout is mocked.
 const built = await build({
@@ -74,6 +75,7 @@ const built = await build({
     export class ItemView extends Component {}
     export const normalizePath = (path) => path;
     export class Notice { constructor(text) { throw new Error(text); } }
+    export const Platform = { isMacOS: false };
     export function setTooltip(el, text, options = {}) { el.setAttribute('aria-label', text); el.setAttribute('data-tooltip-classes', (options.classes ?? []).join(' ')); }
     export function setIcon(el) { el.append(el.ownerDocument.createElementNS('http://www.w3.org/2000/svg', 'svg')); }
     export const loadPdfJs = () => { throw new Error('Not used by editor fixture'); };
@@ -135,6 +137,7 @@ async function fixture(
     `<body><div id="editor"><div id="tools"></div>${Array.from({ length: pageCount }, (_, i) => `<div id="${i ? 'page' + (i + 1) : 'page'}"></div>`).join('')}</div><button id="outside">Outside</button></body>`,
     { pretendToBeVisual: true },
   );
+  installObsidianDom(dom.window);
   const doc = dom.window.document;
   let windowFocused = initialFocus.windowFocused ?? true;
   Object.defineProperty(doc, 'hasFocus', { value: () => windowFocused });
@@ -2777,6 +2780,22 @@ test('shapes are drawn by dragging, then selected, moved, resized, restyled and 
     pick('Red');
     assert.equal(f.session.snapshot.shapes![0]!.fill, undefined);
     assert.deepEqual(f.session.snapshot.shapes![0]!.color, [0.85, 0.15, 0.15]);
+    // Any colour from the picker and any thickness in range.
+    const custom = f.doc.querySelector<HTMLInputElement>('.pfs-shape-menu input.pfs-custom-color')!;
+    custom.value = '#336699';
+    custom.dispatchEvent(new f.doc.defaultView!.Event('change'));
+    assert.deepEqual(f.session.snapshot.shapes![0]!.color, [0.2, 0.4, 0.6]);
+    const thickness = f.doc.querySelector<HTMLInputElement>(
+      '.pfs-shape-menu input[aria-label="Custom thickness"]',
+    )!;
+    thickness.value = '60';
+    thickness.dispatchEvent(new f.doc.defaultView!.Event('change'));
+    assert.equal(f.session.snapshot.shapes![0]!.width, 4, 'out of range is rejected');
+    thickness.value = '7,5';
+    thickness.dispatchEvent(new f.doc.defaultView!.Event('change'));
+    assert.equal(f.session.snapshot.shapes![0]!.width, 7.5);
+    pick('4 pt line');
+    pick('Red');
     f.pointer(f.doc.querySelector('.pfs-shape-hit')!, 'pointerdown', 130, 150);
     f.pointer(f.doc.body, 'pointerup', 130, 150);
 

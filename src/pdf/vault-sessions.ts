@@ -285,7 +285,7 @@ export class VaultSessions {
     const folder = file.path.slice(0, file.path.lastIndexOf('/') + 1);
     let path: string;
     do {
-      path = `${folder}${file.basename} recovered ${globalThis.crypto.randomUUID().slice(0, 8)}.pdf`;
+      path = `${folder}${file.basename} recovered ${crypto.randomUUID().slice(0, 8)}.pdf`;
     } while (this.app.vault.getAbstractFileByPath(path));
     const created = await this.app.vault.createBinary(path, arrayBuffer(draft.bytes));
     try {

@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { JSDOM } from 'jsdom';
 import { bindSurfaceInput, scrollHandoff, wheelPixels } from '../src/ui/surface-input.ts';
+import { installObsidianDom } from './fixtures/obsidian-dom.ts';
 
 /** Bind real input routing to a disposable nested PDF/note DOM with controlled scroll ranges. */
 function fixture() {
@@ -9,6 +10,7 @@ function fixture() {
     '<main style="overflow-y:auto"><div class="pdf" style="overflow-y:auto"><div id="page"></div></div></main>',
     { pretendToBeVisual: true },
   );
+  installObsidianDom(dom.window);
   const doc = dom.window.document;
   const note = doc.querySelector<HTMLElement>('main')!;
   const pdf = doc.querySelector<HTMLElement>('.pdf')!;

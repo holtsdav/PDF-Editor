@@ -68,7 +68,7 @@ export async function hash(bytes: Uint8Array): Promise<string> {
         ? bytes.buffer
         : new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength)
       : bytes.slice();
-  const digest = await globalThis.crypto.subtle.digest('SHA-256', input);
+  const digest = await crypto.subtle.digest('SHA-256', input);
   return Array.from(new Uint8Array(digest), (value) => value.toString(16).padStart(2, '0')).join(
     '',
   );
@@ -175,7 +175,7 @@ export class RecoveryCopies {
     if (!record) {
       const label = name.replace(/\.pdf$/i, '');
       record = {
-        original: `${this.root}/${label} - ${globalThis.crypto.randomUUID().slice(0, 8)}/original.pdf`,
+        original: `${this.root}/${label} - ${crypto.randomUUID().slice(0, 8)}/original.pdf`,
       };
       await this.writeVerified(record.original, bytes);
       record.originalHash = await hash(bytes);

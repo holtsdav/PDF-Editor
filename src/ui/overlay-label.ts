@@ -12,9 +12,9 @@ export function labelOverlay(element: HTMLElement, text: string): void {
   texts.set(element, text);
   let label = labels.get(element);
   if (!label) {
-    label = element.ownerDocument.createElement('span');
+    label = element.ownerDocument.win.createSpan();
     label.hidden = true;
-    label.id = `pfs-overlay-label-${globalThis.crypto.randomUUID()}`;
+    label.id = `pfs-overlay-label-${crypto.randomUUID()}`;
     const host = element.matches('input, textarea') ? element.parentElement : element;
     if (!host) {
       throw new Error('PDF overlay control must be attached before labeling.');
@@ -31,9 +31,9 @@ export function labelOverlay(element: HTMLElement, text: string): void {
 }
 
 export function labelSvgOverlay(element: SVGElement, host: HTMLElement, text: string): () => void {
-  const label = element.ownerDocument.createElement('span');
+  const label = element.ownerDocument.win.createSpan();
   label.hidden = true;
-  label.id = `pfs-overlay-label-${globalThis.crypto.randomUUID()}`;
+  label.id = `pfs-overlay-label-${crypto.randomUUID()}`;
   label.textContent = text;
   host.append(label);
   element.setAttribute('aria-labelledby', label.id);

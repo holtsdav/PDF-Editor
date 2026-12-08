@@ -10,6 +10,7 @@ import { PDFDocument } from 'pdf-lib';
 import { getDocument } from 'pdfjs-dist/legacy/build/pdf.mjs';
 import { measureTextWords } from '../src/ui/text-geometry.ts';
 import type { NativePage } from '../src/compat/native-pdf.ts';
+import { installObsidianDom } from './fixtures/obsidian-dom.ts';
 
 test('move and resize keep boxes inside the page while preserving the opposite edge', () => {
   const bounds: [number, number, number, number] = [0, 0, 600, 800];
@@ -144,6 +145,7 @@ test('word geometry stays in PDF space at every quarter turn and CSS-scaled zoom
         const viewport = page.getViewport({ scale, rotation });
         const cssScale = 0.8;
         const dom = new JSDOM('<div id="page"><div id="text"><span>Alpha Beta</span></div></div>');
+        installObsidianDom(dom.window);
         const doc = dom.window.document;
         const div = doc.querySelector<HTMLElement>('#page')!;
         const layer = doc.querySelector<HTMLElement>('#text')!;
@@ -205,6 +207,7 @@ test('word geometry stays in PDF space at every quarter turn and CSS-scaled zoom
 
 test('missing, skewed or broken glyph measurements fall back without preventing a marker gesture', () => {
   const dom = new JSDOM('<div><span style="transform: rotate(13deg)">Unknown</span></div>');
+  installObsidianDom(dom.window);
   const div = dom.window.document.querySelector('div')!;
   const page = {
     div,

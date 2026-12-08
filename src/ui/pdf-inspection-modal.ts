@@ -29,12 +29,12 @@ export class PdfInspectionModal extends Modal {
   private async inspect(): Promise<void> {
     const [bytes, rawLibrary] = await Promise.all([
       this.app.vault.readBinary(this.file),
-      loadPdfJs(),
+      loadPdfJs() as Promise<unknown>,
     ]);
     if (this.closed) {
       return;
     }
-    const library = asPdfLibrary(rawLibrary as unknown);
+    const library = asPdfLibrary(rawLibrary);
     const task = library.getDocument({
       data: new Uint8Array(bytes),
       isEvalSupported: false,

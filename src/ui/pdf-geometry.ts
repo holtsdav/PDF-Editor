@@ -5,7 +5,7 @@ export function pdfPoint(value: unknown): [number, number] {
   if (!Array.isArray(value) || value.length !== 2) {
     throw new Error('PDF.js returned an invalid point.');
   }
-  const [x, y]: unknown[] = value;
+  const [x, y] = value as unknown[];
   if (
     typeof x !== 'number' ||
     typeof y !== 'number' ||
@@ -21,7 +21,7 @@ export function pdfRectangle(value: unknown): Rect {
   if (!Array.isArray(value) || value.length !== 4) {
     throw new Error('PDF.js returned an invalid rectangle.');
   }
-  const [x1, y1, x2, y2]: unknown[] = value;
+  const [x1, y1, x2, y2] = value as unknown[];
   if (
     typeof x1 !== 'number' ||
     typeof y1 !== 'number' ||

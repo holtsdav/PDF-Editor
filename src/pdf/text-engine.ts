@@ -155,7 +155,7 @@ async function loadWritable(bytes: Uint8Array): Promise<PDFDocument> {
       pending.push(...object.asArray());
     }
     if (++visitedObjects % 2000 === 0) {
-      await new Promise<void>((resolve) => globalThis.setTimeout(resolve, 0));
+      await new Promise<void>((resolve) => window.setTimeout(resolve, 0));
     }
   }
   validateTree(pdf, pdf.catalog.lookup(PDFName.of('Pages')), 'page');
@@ -505,7 +505,11 @@ export async function readTextPdf(bytes: Uint8Array): Promise<TextSnapshot> {
       readOnly: !editableText(field),
       owned,
       alignment:
-        field.getAlignment() === 1 ? 'center' : field.getAlignment() === 2 ? 'right' : 'left',
+        field.getAlignment() === TextAlignment.Center
+          ? 'center'
+          : field.getAlignment() === TextAlignment.Right
+            ? 'right'
+            : 'left',
       ...(!owned && size !== undefined && Number(size) === 0 ? { autoSize: true as const } : {}),
       maxLength: field.getMaxLength(),
       widgets,
@@ -568,7 +572,7 @@ export async function writeTextPdfResult(
               )
           : [],
       )
-      .concat(replacedChoiceAppearances(pdf, changes.choices ?? new Map())),
+      .concat(replacedChoiceAppearances(pdf, changes.choices ?? new Map<string, string>())),
   );
   const embedded = new Map<FontFamily, PDFFont>();
   const getFont = async (family: FontFamily): Promise<PDFFont> => {
@@ -801,7 +805,7 @@ export async function writeTextPdfResult(
     if (!Number.isFinite(size) || size < 0 || size > 200 || !validColor(color)) {
       throw new Error('Invalid text formatting.');
     }
-    const da = `${setFillingRgbColor(...color)}\n${setFontAndSize(font.name, size)}`;
+    const da = `${setFillingRgbColor(...color).toString()}\n${setFontAndSize(font.name, size).toString()}`;
     field.acroField.setDefaultAppearance(da);
     field.acroField.dict.set(PDFName.of('PFSFont'), PDFName.of(family));
     // Keep each authored widget's size/color overrides when only its value changes.
@@ -810,7 +814,7 @@ export async function writeTextPdfResult(
       const widgetSize = /([\d.]+)\s+Tf/.exec(original)?.[1];
       const next =
         !owned && (!format || format.preserveWidgetSizes)
-          ? `${setFillingRgbColor(...(format?.color ?? defaultColor(original)))}\n${setFontAndSize(font.name, widgetSize !== undefined ? Number(widgetSize) : size)}`
+          ? `${setFillingRgbColor(...(format?.color ?? defaultColor(original))).toString()}\n${setFontAndSize(font.name, widgetSize !== undefined ? Number(widgetSize) : size).toString()}`
           : da;
       widget.setDefaultAppearance(next);
       return next;
@@ -839,13 +843,21 @@ export async function writeTextPdfResult(
   }
   writeInk(pdf, changes.strokes, changes.deletedStrokes, replaced);
   if (changes.marks?.size || changes.deletedMarks?.size) {
-    writeMarks(pdf, changes.marks ?? new Map(), changes.deletedMarks ?? new Set());
+    writeMarks(pdf, changes.marks ?? new Map<string, PdfMark>(), changes.deletedMarks ?? new Set());
   }
   if (changes.shapes?.size || changes.deletedShapes?.size) {
-    writeShapes(pdf, changes.shapes ?? new Map(), changes.deletedShapes ?? new Set());
+    writeShapes(
+      pdf,
+      changes.shapes ?? new Map<string, PdfShape>(),
+      changes.deletedShapes ?? new Set(),
+    );
   }
   if (changes.images?.size || changes.deletedImages?.size) {
-    await writeImages(pdf, changes.images ?? new Map(), changes.deletedImages ?? new Set());
+    await writeImages(
+      pdf,
+      changes.images ?? new Map<string, PdfImage>(),
+      changes.deletedImages ?? new Set(),
+    );
   }
   await pdf.flush();
   // Embedded fonts may only resolve after flush; expand the captured refs then.
@@ -858,10 +870,22 @@ export async function writeTextPdfResult(
     throw new Error('PDF page verification failed.');
   }
   const savedStrokes = verifyInk(verified, changes.strokes, changes.deletedStrokes);
-  verifyChoices(saved, changes.choices ?? new Map());
-  verifyMarks(verified, changes.marks ?? new Map(), changes.deletedMarks ?? new Set());
-  verifyShapes(verified, changes.shapes ?? new Map(), changes.deletedShapes ?? new Set());
-  verifyImages(verified, changes.images ?? new Map(), changes.deletedImages ?? new Set());
+  verifyChoices(saved, changes.choices ?? new Map<string, string>());
+  verifyMarks(
+    verified,
+    changes.marks ?? new Map<string, PdfMark>(),
+    changes.deletedMarks ?? new Set(),
+  );
+  verifyShapes(
+    verified,
+    changes.shapes ?? new Map<string, PdfShape>(),
+    changes.deletedShapes ?? new Set(),
+  );
+  verifyImages(
+    verified,
+    changes.images ?? new Map<string, PdfImage>(),
+    changes.deletedImages ?? new Set(),
+  );
   for (const [name, value] of changes.values) {
     if (changes.deleted.has(name)) {
       continue;
@@ -906,7 +930,12 @@ export async function writeTextPdfResult(
   for (const [name, format] of changes.formats) {
     if (
       format.alignment !== undefined &&
-      saved.text(name).getAlignment() !== { left: 0, center: 1, right: 2 }[format.alignment]
+      saved.text(name).getAlignment() !==
+        {
+          left: TextAlignment.Left,
+          center: TextAlignment.Center,
+          right: TextAlignment.Right,
+        }[format.alignment]
     ) {
       throw new Error('PDF alignment verification failed.');
     }
