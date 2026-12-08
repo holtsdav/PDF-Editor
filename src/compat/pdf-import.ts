@@ -11,7 +11,7 @@ import type { ImportSource } from '../pdf/import-cleanup';
 export function watchPdfImportCleanup(
   app: App,
   enabled: () => boolean,
-  recoveryPath = `${app.vault.configDir ?? '.obsidian'}/plugins/pdf-editor/recovery`,
+  recoveryPath = `${app.vault.configDir}/plugins/pdf-editor/recovery`,
 ): () => void {
   const adapter = app.vault.adapter;
   if (

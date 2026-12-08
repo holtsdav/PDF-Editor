@@ -14,8 +14,10 @@ import type { VaultSessions } from '../src/pdf/vault-sessions.ts';
 import type { App } from 'obsidian';
 import { authoredForms, prefixBlank } from './fixtures/authored-forms.ts';
 import { orphanForms } from './fixtures/orphan-forms.ts';
+import { png } from './fixtures/pictures.ts';
 import { getDocument, OPS } from 'pdfjs-dist/legacy/build/pdf.mjs';
 import { bindSurfaceInput } from '../src/ui/surface-input.ts';
+import { installObsidianDom } from './fixtures/obsidian-dom.ts';
 
 // Exercise the actual editor and pointer handlers; only the host API/layout is mocked.
 const built = await build({
@@ -30,12 +32,18 @@ const built = await build({
       name: 'test-host',
       setup(builder) {
         builder.onResolve({ filter: /^obsidian$/ }, () => ({ path: 'host', namespace: 'test' }));
+        builder.onResolve({ filter: /^electron$/ }, () => ({
+          path: 'electron',
+          namespace: 'test',
+        }));
         builder.onResolve({ filter: /\/pdf-font$/ }, () => ({ path: 'font', namespace: 'test' }));
         builder.onLoad({ filter: /.*/, namespace: 'test' }, (args) => ({
           contents:
             args.path === 'font'
               ? 'export const usePdfFont = () => () => {};'
-              : `
+              : args.path === 'electron'
+                ? 'export const clipboard = { writeBuffer(format, buffer) { globalThis.lastClipboardBuffer = { format, buffer }; } };'
+                : `
     export class Component {
       cleanups = []; children = [];
       register(fn) { this.cleanups.push(fn); }
@@ -45,9 +53,41 @@ const built = await build({
       unload() { this.onunload?.(); for (const child of this.children) child.unload(); for (const fn of this.cleanups.splice(0).reverse()) fn(); }
     }
     export class Scope { constructor(parent) { this.parent = parent; this.handlers = []; } register(modifiers, key, func) { const handler = { modifiers, key, func }; this.handlers.push(handler); return handler; } }
-    export class Menu { hide() {} }
+    export class Menu {
+      items = [];
+      hide() { this.hidden?.(); }
+      onHide(fn) { this.hidden = fn; return this; }
+      addSeparator() { return this; }
+      addItem(build) {
+        const item = { title: '', disabled: false, checked: undefined, click: () => {} };
+        const api = {
+          setTitle(t) { item.title = t; return api; },
+          setIcon() { return api; },
+          setSection(section) { item.section = section; return api; },
+          setWarning(warning) { item.warning = warning; return api; },
+          setIsLabel(isLabel) { item.isLabel = isLabel; return api; },
+          setDisabled(d) { item.disabled = d; return api; },
+          setChecked(c) { item.checked = c; return api; },
+          onClick(fn) { item.click = fn; return api; },
+        };
+        build(api);
+        this.items.push(item);
+        return this;
+      }
+      showAtMouseEvent() { globalThis.lastMenu = this; }
+      showAtPosition() { globalThis.lastMenu = this; }
+    }
     export class Modal extends Component {}
-    export class Notice { constructor(text) { throw new Error(text); } }
+    export class ItemView extends Component {}
+    export const normalizePath = (path) => path;
+    export class FileSystemAdapter {
+      constructor(base = '/vault') { this.base = base; }
+      getBasePath() { return this.base; }
+      getFullPath(path) { return this.base + '/' + path; }
+    }
+    globalThis.testFileSystemAdapter = FileSystemAdapter;
+    export class Notice { constructor(text) { if (globalThis.onNotice) { globalThis.onNotice(text); return; } throw new Error(text); } }
+    export const Platform = { isMacOS: false, isWin: false };
     export function setTooltip(el, text, options = {}) { el.setAttribute('aria-label', text); el.setAttribute('data-tooltip-classes', (options.classes ?? []).join(' ')); }
     export function setIcon(el) { el.append(el.ownerDocument.createElementNS('http://www.w3.org/2000/svg', 'svg')); }
     export const loadPdfJs = () => { throw new Error('Not used by editor fixture'); };
@@ -65,6 +105,46 @@ await mkdir(new URL('../tmp/ui-tests/', import.meta.url), { recursive: true });
 const moduleUrl = new URL('../tmp/ui-tests/editor.mjs', import.meta.url);
 await writeFile(moduleUrl, built.outputFiles[0]!.text);
 const { TextEditor } = (await import(moduleUrl.href)) as { TextEditor: typeof Editor };
+const copyHost = await build({
+  entryPoints: ['src/compat/copy-pdf.ts'],
+  bundle: true,
+  write: false,
+  format: 'esm',
+  platform: 'node',
+  packages: 'external',
+  plugins: [
+    {
+      name: 'copy-test-host',
+      setup(builder) {
+        builder.onResolve({ filter: /^obsidian$/ }, () => ({ path: 'host', namespace: 'copy' }));
+        builder.onResolve({ filter: /^electron$/ }, () => ({
+          path: 'electron',
+          namespace: 'copy',
+        }));
+        builder.onLoad({ filter: /.*/, namespace: 'copy' }, (args) => ({
+          contents:
+            args.path === 'electron'
+              ? 'export const clipboard = { writeBuffer(format, buffer) { globalThis.lastClipboardBuffer = { format, buffer }; } };'
+              : `
+                export class FileSystemAdapter {
+                  constructor(base = '/vault') { this.base = base; }
+                  getFullPath(path) { return this.base + '/' + path; }
+                }
+                export const Platform = { isMacOS: true, isWin: false };
+              `,
+        }));
+      },
+    },
+  ],
+});
+const copyUrl = new URL('../tmp/ui-tests/copy-pdf.mjs', import.meta.url);
+await writeFile(copyUrl, copyHost.outputFiles[0]!.text);
+const { fileClipboardPayload } = (await import(copyUrl.href)) as {
+  fileClipboardPayload(
+    fullPath: string,
+    platform?: 'darwin' | 'win32' | 'linux',
+  ): { format: string; buffer: Buffer };
+};
 const font = new Uint8Array(
   await readFile(new URL('../assets/fonts/NotoSans-Regular.ttf', import.meta.url)),
 );
@@ -109,6 +189,7 @@ async function fixture(
     `<body><div id="editor"><div id="tools"></div>${Array.from({ length: pageCount }, (_, i) => `<div id="${i ? 'page' + (i + 1) : 'page'}"></div>`).join('')}</div><button id="outside">Outside</button></body>`,
     { pretendToBeVisual: true },
   );
+  installObsidianDom(dom.window);
   const doc = dom.window.document;
   let windowFocused = initialFocus.windowFocused ?? true;
   Object.defineProperty(doc, 'hasFocus', { value: () => windowFocused });
@@ -191,7 +272,7 @@ async function fixture(
   const native = {
     identity: {},
     element: doc.querySelector('#editor')!,
-    file: {},
+    file: { path: 'folder/sample & copy.pdf' },
     toolbarHost: () => doc.querySelector('#tools')!,
     answerLineButton: () => scanButton,
     pages: () =>
@@ -370,7 +451,7 @@ test('a 450-page PDF bounds editing layers while retaining an offscreen caret an
 });
 
 test('virtualized pages retain active placement and pen capture until cancelled, without adding history', async () => {
-  for (const tool of ['Add text box', 'Pen']) {
+  for (const tool of ['Text box', 'Pen']) {
     const visible = [1];
     const f = await fixture(450, false, 0, undefined, undefined, visible);
     try {
@@ -439,6 +520,47 @@ test('unfocused spacing values scrub with captured pointers, retain the PDF care
         (await readTextPdf(f.bytes())).fields.find((item) => item.name === field.name)![property],
         expected,
       );
+      if (label.startsWith('Letter')) {
+        // Text size slider previews live, commits once on release, and double-click edits directly.
+        const currentSize = () =>
+          f.session.snapshot.fields.find((item) => item.name === field.name)!.fontSize;
+        const slider = f.doc.querySelector<HTMLInputElement>(
+          '.pfs-tool-popover input[aria-label="Custom text size"]',
+        )!;
+        const wrap = f.doc.querySelector<HTMLElement>('.pfs-text-sizes .pfs-size-value-wrap')!;
+        const valueText = () => f.doc.querySelector('.pfs-text-sizes .pfs-size-value')!.textContent;
+        assert.equal(valueText(), '14');
+        slider.value = '700';
+        slider.dispatchEvent(new f.doc.defaultView!.Event('input'));
+        assert.equal(currentSize(), 14, 'live slider preview does not commit mid-drag');
+        assert.notEqual(valueText(), '14');
+        slider.value = '600';
+        slider.dispatchEvent(new f.doc.defaultView!.Event('input'));
+        slider.dispatchEvent(new f.doc.defaultView!.Event('change'));
+        assert.equal(currentSize(), Number(valueText()));
+        f.session.undoStroke();
+        assert.equal(currentSize(), 14, 'one undo reverts the entire slider drag');
+        assert.equal(valueText(), '14', 'undo syncs the slider label');
+        // Double-click numeric edit: Escape cancels, invalid reverts, Enter commits, preset syncs slider.
+        wrap.dispatchEvent(new f.doc.defaultView!.MouseEvent('dblclick', { bubbles: true }));
+        const edit = wrap.querySelector<HTMLInputElement>('.pfs-size-edit')!;
+        assert.equal(edit.hidden, false);
+        edit.value = '30';
+        edit.dispatchEvent(f.key('Escape'));
+        assert.equal(edit.hidden, true);
+        assert.equal(valueText(), '14');
+        wrap.dispatchEvent(new f.doc.defaultView!.MouseEvent('dblclick', { bubbles: true }));
+        edit.value = '999';
+        edit.dispatchEvent(f.key('Enter'));
+        assert.equal(valueText(), '14', 'out-of-range reverts');
+        wrap.dispatchEvent(new f.doc.defaultView!.MouseEvent('dblclick', { bubbles: true }));
+        edit.value = '21.5';
+        edit.dispatchEvent(f.key('Enter'));
+        assert.equal(valueText(), '21.5');
+        assert.equal(currentSize(), 21.5);
+        f.doc.querySelector<HTMLButtonElement>('[aria-label="14 point text"]')!.click();
+        assert.equal(valueText(), '14');
+      }
     } finally {
       f.dispose();
     }
@@ -811,7 +933,7 @@ test('modifier-wheel zoom cancels text placement before changing its viewport an
       },
     });
     try {
-      f.tool('Add text box');
+      f.tool('Text box');
       f.pointer(layer, 'pointerdown', 80, 180);
       f.pointer(layer, 'pointermove', 240, 280);
       assert(f.doc.querySelector('.pdf-form-studio-placement'));
@@ -847,7 +969,7 @@ test('click and drag Text placement each return to Select after one box', async 
   try {
     const layer = f.doc.querySelector('.pdf-form-studio-layer')!;
     for (const drag of [false, true]) {
-      f.tool('Add text box');
+      f.tool('Text box');
       f.pointer(layer, 'pointerdown', drag ? 340 : 80, drag ? 250 : 180);
       if (drag) {
         f.pointer(layer, 'pointermove', 500, 300);
@@ -861,7 +983,7 @@ test('click and drag Text placement each return to Select after one box', async 
       );
       assert.equal(
         f.doc
-          .querySelector<HTMLButtonElement>('button[aria-label^="Add text box"]')!
+          .querySelector<HTMLButtonElement>('button[aria-label^="Text box"]')!
           .getAttribute('aria-pressed'),
         'false',
       );
@@ -886,6 +1008,24 @@ test('click and drag Text placement each return to Select after one box', async 
 test('blank-space marquee selects mixed objects, moves as one group, cancels and undoes atomically', async () => {
   const f = await fixture();
   try {
+    // Shapes and pictures join groups too; a separate arrow and picture are added by Shift+click.
+    const shape = f.session.addShape({
+      page: 1,
+      kind: 'rectangle',
+      box: [200, 640, 260, 670],
+      color: [1, 0, 0],
+      width: 2,
+    });
+    const arrow = f.session.addShape({
+      page: 1,
+      kind: 'arrow',
+      start: [400, 300],
+      end: [500, 350],
+      color: [0, 0, 1],
+      width: 2,
+    });
+    const picture = f.session.addImage({ page: 1, box: [400, 100, 460, 130], bytes: png(4, 2) });
+    f.editor.refresh();
     const text = f.session.add(1, [80, 580, 180, 610], 14, true);
     f.session.setValue(text.name, 'Group answer');
     const stroke = f.session.addStroke(
@@ -902,7 +1042,24 @@ test('blank-space marquee selects mixed objects, moves as one group, cancels and
     f.pointer(page, 'pointerdown', 60, 160);
     f.pointer(page, 'pointermove', 310, 240);
     f.pointer(page, 'pointerup', 310, 240);
-    assert.equal(f.doc.querySelectorAll('.is-multi-selected').length, 2);
+    assert.equal(f.doc.querySelectorAll('.is-multi-selected').length, 3);
+    for (const [selector, x, y] of [
+      [`[data-shape-id="${arrow.id}"] .pfs-shape-hit`, 450, 475],
+      [`[data-image-id="${picture.id}"]`, 430, 685],
+    ] as const) {
+      const down = f.pointer(f.doc.querySelector(selector)!, 'pointerdown', x, y, true);
+      assert.equal(down.defaultPrevented, true);
+    }
+    assert.deepEqual(
+      (f.editor as unknown as { selection: { objects: { kind: string }[] } }).selection.objects
+        .map((item) => item.kind)
+        .sort(),
+      ['image', 'ink', 'shape', 'shape', 'text'],
+    );
+    // Back to the marquee group for the move below.
+    f.pointer(page, 'pointerdown', 60, 160);
+    f.pointer(page, 'pointermove', 310, 240);
+    f.pointer(page, 'pointerup', 310, 240);
     const originalText = [...text.widgets[0]!.rect];
     const originalInk = structuredClone(stroke.points);
     const frame = f.doc.querySelector('.pdf-form-studio-box')!;
@@ -923,6 +1080,8 @@ test('blank-space marquee selects mixed objects, moves as one group, cancels and
       f.session.snapshot.strokes[0]!.points,
       originalInk.map(([x, y]) => [x + 30, y - 20]),
     );
+    assert.deepEqual(f.session.snapshot.shapes![0]!.box, [230, 620, 290, 650]);
+    assert.equal(f.session.snapshot.shapes![0]!.id, shape.id);
     f.doc.body.dispatchEvent(f.key('z', { metaKey: true }));
     assert.deepEqual(f.session.snapshot.fields[0]!.widgets[0]!.rect, originalText);
     assert.deepEqual(f.session.snapshot.strokes[0]!.points, originalInk);
@@ -931,12 +1090,19 @@ test('blank-space marquee selects mixed objects, moves as one group, cancels and
     const reopened = await readTextPdf(f.bytes());
     assert.equal(reopened.fields[0]!.value, 'Group answer');
     assert.equal(reopened.strokes.length, 1);
+    assert.equal(reopened.shapes!.length, 2);
     f.doc.body.dispatchEvent(f.key('Delete'));
     assert.equal(f.session.snapshot.fields.length, 0);
     assert.equal(f.session.snapshot.strokes.length, 0);
+    assert.deepEqual(
+      f.session.snapshot.shapes!.map((item) => item.id),
+      [arrow.id],
+    );
     f.session.undoStroke();
     assert.equal(f.session.snapshot.fields.length, 1);
     assert.equal(f.session.snapshot.strokes.length, 1);
+    assert.equal(f.session.snapshot.shapes!.length, 2);
+    assert.equal(f.session.snapshot.images!.length, 1);
   } finally {
     f.dispose();
   }
@@ -970,9 +1136,9 @@ test('another view starting an ink action cancels a pending group drag without c
     f.session.finishInkAction(false, owner);
     assert.deepEqual(text.widgets[0]!.rect, [80, 580, 180, 610]);
     assert.equal(f.session.snapshot.strokes.length, 1);
-    assert.equal(
+    assert.match(
       (f.doc.querySelector('.pdf-form-studio-box') as HTMLElement).style.translate,
-      '0px 0px',
+      /^0px(?: 0px)?$/,
     );
   } finally {
     f.dispose();
@@ -995,7 +1161,7 @@ test('detected answers use Select, reuse fields and never create boxes from subs
     );
     assert.equal(
       f.doc
-        .querySelector<HTMLButtonElement>('button[aria-label^="Add text box"]')!
+        .querySelector<HTMLButtonElement>('button[aria-label^="Text box"]')!
         .getAttribute('aria-pressed'),
       'false',
     );
@@ -1783,7 +1949,7 @@ test('host-first preview routing preserves typing undo and guards toolbar, compo
     assert.equal(shortcut(input).defaultPrevented, false);
     assert.equal(f.noteUndos(), 0);
     assert.equal(field.value, 'Typing');
-    const pen = f.doc.querySelector<HTMLButtonElement>('[aria-label="Pen"]')!;
+    const pen = f.doc.querySelector<HTMLButtonElement>('[aria-label^="Pen"]')!;
     pen.focus();
     assert.equal(shortcut(pen, { isComposing: true }).defaultPrevented, false);
     assert.equal(f.session.snapshot.fields.length, 1);
@@ -1994,7 +2160,7 @@ test('resize interruptions preserve redo and release autosave without partial ge
         f.doc.querySelector<HTMLButtonElement>('#outside')!.focus();
       }
       if (cancel === 'tool') {
-        f.tool('Add text box');
+        f.tool('Text box');
       }
       if (cancel === 'viewport') {
         f.viewports[0]!.width += 1;
@@ -2026,6 +2192,29 @@ test('snapped marker preview and saved PDF use the selected thickness as a minim
       f.editor.refresh();
       f.tool('Highlighter');
       f.doc.querySelector<HTMLButtonElement>('.pfs-properties-button')!.click();
+      if (width === 8) {
+        // Thickness slider and double-click editor sync with presets and re-apply custom sizes.
+        const wrap = f.doc.querySelector<HTMLElement>('.pfs-widths .pfs-size-value-wrap')!;
+        const valueLabel = () => f.doc.querySelector('.pfs-widths .pfs-size-value')!.textContent;
+        const value = () =>
+          f.doc.querySelector('.pfs-properties-button .pfs-tool-value')!.textContent;
+        const type = (text: string, key = 'Enter') => {
+          wrap.dispatchEvent(new f.doc.defaultView!.MouseEvent('dblclick', { bubbles: true }));
+          const edit = wrap.querySelector<HTMLInputElement>('.pfs-size-edit')!;
+          edit.value = text;
+          edit.dispatchEvent(f.key(key));
+        };
+        type('37');
+        assert.equal(value(), '37 pt');
+        assert.equal(valueLabel(), '37');
+        f.doc.querySelector<HTMLButtonElement>('[aria-label="14 point line"]')!.click();
+        assert.equal(value(), '14 pt');
+        assert.equal(valueLabel(), '14');
+        type('25', 'Escape');
+        assert.equal(value(), '14 pt', 'Escape cancels direct edit');
+        type('37');
+        assert.equal(value(), '37 pt');
+      }
       f.doc.querySelector<HTMLButtonElement>(`[aria-label="${width} point line"]`)!.click();
       f.doc.querySelector<HTMLButtonElement>('[aria-label="Snap to text"]')!.click();
       f.doc.querySelector<HTMLButtonElement>('[aria-label="Close tool settings"]')!.click();
@@ -2123,6 +2312,1246 @@ test('pen strokes and IME composition hold the gesture guard to defer autosave u
     assert.equal(f.writes(), 3);
     assert.equal((await readTextPdf(f.bytes())).fields[0]!.value, 'After page teardown');
   } finally {
+    f.dispose();
+  }
+});
+
+test('checkboxes, radio buttons and dropdowns are clickable on the page and autosave', async () => {
+  const pdf = await PDFDocument.create();
+  const page = pdf.addPage([600, 800]);
+  const form = pdf.getForm();
+  form.createCheckBox('agree').addToPage(page, { x: 40, y: 700, width: 16, height: 16 });
+  const radio = form.createRadioGroup('size');
+  radio.addOptionToPage('small', page, { x: 40, y: 650, width: 14, height: 14 });
+  radio.addOptionToPage('large', page, { x: 90, y: 650, width: 14, height: 14 });
+  const dropdown = form.createDropdown('country');
+  dropdown.addOptions(['Germany', 'Austria']);
+  dropdown.addToPage(page, { x: 40, y: 600, width: 160, height: 20 });
+  const listBox = form.createOptionList('topic');
+  listBox.addOptions(['Forms', 'Shapes']);
+  listBox.addToPage(page, { x: 300, y: 560, width: 160, height: 60 });
+  const locked = form.createCheckBox('locked');
+  locked.addToPage(page, { x: 40, y: 550, width: 16, height: 16 });
+  locked.enableReadOnly();
+  const f = await fixture(1, false, 0, await pdf.save());
+  try {
+    const checkbox = f.doc.querySelector<HTMLButtonElement>('button.pfs-choice-checkbox')!;
+    assert.ok(checkbox, 'editable checkbox is painted');
+    assert.equal(
+      f.doc.querySelectorAll('button.pfs-choice-checkbox').length,
+      1,
+      'read-only stays in background',
+    );
+    assert.equal(checkbox.getAttribute('aria-checked'), 'false');
+    // Placed over the PDF widget rectangle, including pdf-lib's half-border padding.
+    assert.deepEqual(
+      [checkbox.style.left, checkbox.style.top, checkbox.style.width, checkbox.style.height],
+      ['39.5px', '83.5px', '17px', '17px'],
+    );
+    checkbox.click();
+    assert.equal(checkbox.getAttribute('aria-checked'), 'true');
+    assert.equal(checkbox.textContent, '✔');
+    checkbox.click();
+    assert.equal(checkbox.getAttribute('aria-checked'), 'false');
+    checkbox.click();
+
+    const radios = [...f.doc.querySelectorAll<HTMLButtonElement>('button.pfs-choice-radio')];
+    assert.equal(radios.length, 2);
+    radios[1]!.click();
+    assert.deepEqual(
+      radios.map((button) => button.getAttribute('aria-checked')),
+      ['false', 'true'],
+    );
+    radios[0]!.click();
+    assert.deepEqual(
+      radios.map((button) => button.getAttribute('aria-checked')),
+      ['true', 'false'],
+    );
+
+    // A list box shows its options in place, with nothing chosen yet.
+    const listSelect = f.doc.querySelector<HTMLSelectElement>(
+      '.pfs-choice-list select.pfs-choice-select',
+    )!;
+    assert.deepEqual(
+      [
+        [...listSelect.options].map((option) => option.value),
+        listSelect.size,
+        listSelect.selectedIndex,
+      ],
+      [['Forms', 'Shapes'], 2, -1],
+    );
+    // The clear button returns a list box to no selection.
+    const clear = f.doc.querySelector<HTMLButtonElement>('.pfs-choice-list .pfs-choice-clear')!;
+    assert.equal(clear.hidden, true);
+    listSelect.value = 'Shapes';
+    listSelect.dispatchEvent(new f.doc.defaultView!.Event('change', { bubbles: true }));
+    const topic = () => f.session.snapshot.choices!.find((field) => field.name === 'topic')!.value;
+    assert.equal(topic(), 'Shapes');
+    assert.equal(clear.hidden, false);
+    clear.click();
+    assert.equal(topic(), '');
+    assert.equal(listSelect.selectedIndex, -1);
+    const select = f.doc.querySelector<HTMLSelectElement>(
+      '.pfs-choice-dropdown select.pfs-choice-select',
+    )!;
+    assert.deepEqual(
+      [...select.options].map((option) => option.value),
+      ['', 'Germany', 'Austria'],
+    );
+    select.value = 'Austria';
+    select.dispatchEvent(new f.doc.defaultView!.Event('change', { bubbles: true }));
+    assert.equal(
+      f.session.snapshot.choices!.find((field) => field.name === 'country')!.value,
+      'Austria',
+    );
+
+    // Undo reverts the last choice and the control follows.
+    f.session.undoStroke();
+    f.editor.refresh();
+    assert.equal(select.value, '');
+
+    select.value = 'Germany';
+    select.dispatchEvent(new f.doc.defaultView!.Event('change', { bubbles: true }));
+    await pause(1100);
+    await f.session.save();
+    assert.equal(f.session.status, 'saved');
+    const saved = (await PDFDocument.load(f.bytes())).getForm();
+    assert.equal(saved.getCheckBox('agree').isChecked(), true);
+    assert.equal(saved.getRadioGroup('size').getSelected(), 'small');
+    assert.deepEqual(saved.getDropdown('country').getSelected(), ['Germany']);
+    assert.equal(saved.getCheckBox('locked').isChecked(), false);
+  } finally {
+    f.dispose();
+  }
+});
+
+test('selected PDF text is highlighted, commented and saved; notes are placed with the note tool', async () => {
+  const f = await fixture();
+  try {
+    const page = f.doc.querySelector<HTMLElement>('#page')!;
+    const textLayer = f.doc.createElement('div');
+    textLayer.className = 'textLayer pfs-text-layer';
+    const span = f.doc.createElement('span');
+    span.textContent = 'Important sentence';
+    textLayer.append(span);
+    page.prepend(textLayer);
+    // jsdom has no layout: the selection covers one text line at y 100-114 (viewport px).
+    const range = f.doc.createRange();
+    range.selectNodeContents(span);
+    Object.assign(f.doc.defaultView!.Range.prototype, {
+      getClientRects: () => [
+        { left: 50, right: 150, top: 100, bottom: 114, width: 100, height: 14 },
+        { left: 150, right: 220, top: 100.5, bottom: 113.5, width: 70, height: 13 },
+      ],
+    });
+    const selection = f.doc.getSelection()!;
+    selection.removeAllRanges();
+    selection.addRange(range);
+    f.pointer(span, 'pointerup');
+    await pause(5);
+    const bar = f.doc.querySelector<HTMLElement>('.pfs-selection-bar')!;
+    assert.ok(bar, 'highlight bar appears next to the selection');
+    const swatches = [...bar.querySelectorAll<HTMLButtonElement>('.pfs-mark-swatch')];
+    assert.equal(swatches.length, 4);
+    assert.equal(
+      bar.querySelectorAll('.pfs-mark-swatch.is-active, .pfs-custom-color.is-custom').length,
+      0,
+      'unhighlighted selection marks no colour as active',
+    );
+    swatches[1]!.click(); // green
+    // The text stays selected (with its bar) so another markup can follow.
+    const activeBar = f.doc.querySelector<HTMLElement>('.pfs-selection-bar')!;
+    assert.ok(activeBar);
+    assert.deepEqual(
+      [...activeBar.querySelectorAll<HTMLButtonElement>('.pfs-mark-swatch')].map((s) =>
+        s.classList.contains('is-active'),
+      ),
+      [false, true, false, false],
+      'only the highlighted text colour is marked active',
+    );
+    assert.equal(
+      activeBar.querySelector('.pfs-custom-color')!.classList.contains('is-custom'),
+      false,
+    );
+    // Custom highlight colour marks the custom swatch active, and unhighlighted text clears it.
+    const customMark = activeBar.querySelector<HTMLInputElement>(
+      '.pfs-custom-color input[type="color"]',
+    )!;
+    customMark.value = '#336699';
+    customMark.dispatchEvent(new f.doc.defaultView!.Event('change'));
+    const customBar = f.doc.querySelector<HTMLElement>('.pfs-selection-bar')!;
+    assert.equal(customBar.querySelectorAll('.pfs-mark-swatch.is-active').length, 0);
+    assert.equal(
+      customBar.querySelector('.pfs-custom-color')!.classList.contains('is-custom'),
+      true,
+    );
+    // Switch back to green for the rest of the scenario.
+    customBar.querySelectorAll<HTMLButtonElement>('.pfs-mark-swatch')[1]!.click();
+    assert.equal(selection.rangeCount, 1);
+    selection.removeAllRanges();
+    const marks = f.session.snapshot.marks!;
+    assert.equal(marks.length, 1);
+    // Two selection rectangles on one line become one PDF quad (y flipped).
+    assert.deepEqual(marks[0]!.quads, [[50, 686, 220, 700]]);
+    assert.deepEqual(marks[0]!.color, [0.45, 0.9, 0.45]);
+    assert.equal(f.doc.querySelectorAll('.pfs-mark-quad').length, 1);
+
+    // Clicking the highlighted text opens its comment box.
+    const click = new f.doc.defaultView!.MouseEvent('click', {
+      bubbles: true,
+      clientX: 100,
+      clientY: 107,
+    });
+    span.dispatchEvent(click);
+    const popover = f.doc.querySelector<HTMLElement>('.pfs-mark-popover')!;
+    assert.ok(popover, 'comment box opens');
+    const textarea = popover.querySelector<HTMLTextAreaElement>('textarea')!;
+    // After focus leaves (e.g. another window), clicking back into the comment must work.
+    textarea.blur();
+    assert.equal(f.pointer(textarea, 'pointerdown', 100, 130).defaultPrevented, false);
+    assert.ok(f.doc.querySelector('.pfs-mark-popover'), 'comment box stays open');
+    textarea.value = 'Prüfungsrelevant';
+    textarea.dispatchEvent(new f.doc.defaultView!.Event('input', { bubbles: true }));
+    popover.querySelector<HTMLButtonElement>('.pfs-mark-done')!.click();
+    assert.equal(f.doc.querySelector('.pfs-mark-popover'), null);
+    assert.ok(f.doc.querySelector('.pfs-mark-badge'), 'commented highlights show a badge');
+    // Re-colouring the whole highlight keeps it, and its comment, in place.
+    const commented = f.session.snapshot.marks![0]!.id;
+    selection.removeAllRanges();
+    selection.addRange(range);
+    f.pointer(span, 'pointerup');
+    await pause(5);
+    f.doc.querySelectorAll<HTMLButtonElement>('.pfs-selection-bar .pfs-mark-swatch')[2]!.click();
+    assert.deepEqual(
+      f.session.snapshot.marks!.map((mark) => [mark.id, mark.comment, mark.color]),
+      [[commented, 'Prüfungsrelevant', [0.45, 0.75, 1]]],
+    );
+    // A wider selection re-colours the highlight in place and marks the extra words too.
+    selection.removeAllRanges();
+    selection.addRange(range);
+    Object.assign(f.doc.defaultView!.Range.prototype, {
+      getClientRects: () => [
+        { left: 50, right: 300, top: 100, bottom: 114, width: 250, height: 14 },
+      ],
+    });
+    f.pointer(span, 'pointerup');
+    await pause(5);
+    f.doc.querySelectorAll<HTMLButtonElement>('.pfs-selection-bar .pfs-mark-swatch')[1]!.click();
+    const wider = f.session.snapshot.marks!;
+    assert.deepEqual(
+      wider.map((mark) => [mark.id === commented, mark.quads, mark.comment, mark.color]),
+      [
+        [true, [[50, 686, 220, 700]], 'Prüfungsrelevant', [0.45, 0.9, 0.45]],
+        [false, [[220, 686, 300, 700]], '', [0.45, 0.9, 0.45]],
+      ],
+    );
+
+    // Note tool: click places a note and opens its comment box.
+    f.tool('Note');
+    const layer = f.doc.querySelector<HTMLElement>('.pdf-form-studio-layer')!;
+    assert.equal(layer.dataset.tool, 'note');
+    f.pointer(layer, 'pointerdown', 400, 200);
+    const notePopover = f.doc.querySelector<HTMLElement>('.pfs-mark-popover')!;
+    assert.ok(notePopover);
+    const noteText = notePopover.querySelector<HTMLTextAreaElement>('textarea')!;
+    noteText.value = 'Frage klären';
+    noteText.dispatchEvent(new f.doc.defaultView!.Event('input', { bubbles: true }));
+    notePopover.querySelector<HTMLButtonElement>('.pfs-mark-done')!.click();
+    assert.ok(f.doc.querySelector('.pfs-mark-note'));
+
+    // A note closed without text is discarded.
+    f.tool('Note');
+    f.pointer(layer, 'pointerdown', 300, 300);
+    f.doc.querySelector<HTMLButtonElement>('.pfs-mark-popover .pfs-mark-done')!.click();
+    assert.equal(f.session.snapshot.marks!.length, 3);
+
+    await f.session.save();
+    const saved = await PDFDocument.load(f.bytes());
+    const annotations = await (
+      await (await getDocument({ data: f.bytes().slice() }).promise).getPage(1)
+    ).getAnnotations();
+    assert.deepEqual(
+      annotations
+        .filter((item) => item.subtype !== 'Popup')
+        .map((item) => [item.subtype, item.contentsObj?.str]),
+      [
+        ['Highlight', 'Prüfungsrelevant'],
+        ['Highlight', ''],
+        ['Text', 'Frage klären'],
+      ],
+    );
+    assert.equal(saved.getPageCount(), 1);
+
+    // Overlapping highlights: re-colouring 50–200 keeps no old colour inside the selection.
+    for (const mark of [...f.session.snapshot.marks!]) {
+      f.session.deleteMark(mark.id);
+    }
+    const yellow: [number, number, number] = [1, 0.85, 0.1];
+    const first = f.session.addMark({
+      page: 1,
+      kind: 'highlight',
+      quads: [[50, 686, 150, 700]],
+      color: yellow,
+    });
+    f.session.addMark({ page: 1, kind: 'highlight', quads: [[100, 686, 250, 700]], color: yellow });
+    f.editor.refresh();
+    Object.assign(f.doc.defaultView!.Range.prototype, {
+      getClientRects: () => [
+        { left: 50, right: 200, top: 100, bottom: 114, width: 150, height: 14 },
+      ],
+    });
+    selection.removeAllRanges();
+    selection.addRange(range);
+    f.pointer(span, 'pointerup');
+    await pause(5);
+    f.doc.querySelectorAll<HTMLButtonElement>('.pfs-selection-bar .pfs-mark-swatch')[2]!.click();
+    assert.deepEqual(
+      f.session.snapshot.marks!.map((mark) => [mark.id === first.id, mark.quads, mark.color]),
+      [
+        [true, [[50, 686, 150, 700]], [0.45, 0.75, 1]],
+        [false, [[200, 686, 250, 700]], yellow],
+        [false, [[150, 686, 200, 700]], [0.45, 0.75, 1]],
+      ],
+    );
+  } finally {
+    f.dispose();
+  }
+});
+
+test('toolbar list buttons and keys make bulleted and numbered lists and indent text boxes', async () => {
+  const f = await fixture();
+  try {
+    const group = f.doc.querySelector<HTMLElement>('.pdf-form-studio-list-controls')!;
+    assert.ok(group, 'list buttons live in the toolbar');
+    assert.equal(group.hidden, true, 'hidden while no text box is selected');
+    const field = f.session.add(1, [80, 500, 400, 640], 14, true);
+    f.editor.refresh();
+    const input = f.doc.querySelector<HTMLTextAreaElement>(`[data-pdf-field="${field.name}"]`)!;
+    // assert.equal narrows literal types; read the live value through a function.
+    const text = (): string => input.value;
+    input.focus();
+    input.value = 'Milk\nEggs';
+    input.dispatchEvent(new f.doc.defaultView!.Event('input'));
+    assert.equal(group.hidden, false, 'shown while typing in a text box');
+
+    // f.tool presses like a real click: pointerdown, focus moves to the button, then click.
+    input.setSelectionRange(0, input.value.length);
+    f.tool('Numbered list');
+    assert.equal(text(), '1. Milk\n2. Eggs');
+    assert.equal(f.doc.activeElement, input, 'typing continues in the text box');
+    assert.equal(input.readOnly, false);
+
+    // Enter at the end continues numbering.
+    input.setSelectionRange(input.value.length, input.value.length);
+    const enter = f.key('Enter');
+    input.dispatchEvent(enter);
+    assert.equal(enter.defaultPrevented, true);
+    assert.equal(text(), '1. Milk\n2. Eggs\n3. ');
+    input.setRangeText('Bread', input.selectionStart, input.selectionEnd, 'end');
+    input.dispatchEvent(new f.doc.defaultView!.Event('input'));
+
+    // Tab nests the current item; the toolbar buttons change indentation too.
+    input.dispatchEvent(f.key('Tab'));
+    assert.equal(text(), '1. Milk\n2. Eggs\n    a. Bread');
+    f.tool('Decrease indent');
+    assert.equal(text(), '1. Milk\n2. Eggs\n3. Bread');
+    f.tool('Increase indent');
+    input.setSelectionRange(0, input.value.length);
+    f.tool('Bulleted list');
+    assert.equal(text(), '• Milk\n• Eggs\n    – Bread');
+    assert.equal(f.session.snapshot.fields.find((item) => item.name === field.name)!.value, text());
+
+    // A selected (not focused) box is still a target; without a caret all lines change.
+    input.blur();
+    f.tool('Bulleted list');
+    assert.equal(text(), 'Milk\nEggs\n    Bread');
+
+    // One undo step per list action.
+    f.session.undoStroke();
+    assert.equal(
+      f.session.snapshot.fields.find((item) => item.name === field.name)!.value,
+      '• Milk\n• Eggs\n    – Bread',
+    );
+    await f.session.save();
+    const saved = (await PDFDocument.load(f.bytes())).getForm().getTextField(field.name);
+    assert.equal(saved.getText(), '• Milk\n• Eggs\n    – Bread');
+
+    // Clicking outside the box hides the buttons again.
+    const outside = f.doc.querySelector<HTMLButtonElement>('#outside')!;
+    f.pointer(outside, 'pointerdown');
+    outside.focus();
+    await pause(5);
+    assert.equal(group.hidden, true);
+  } finally {
+    f.dispose();
+  }
+});
+
+test('the toolbar highlight button highlights selected PDF text in the chosen colour', async () => {
+  const f = await fixture();
+  try {
+    const page = f.doc.querySelector<HTMLElement>('#page')!;
+    const textLayer = f.doc.createElement('div');
+    textLayer.className = 'textLayer pfs-text-layer';
+    const span = f.doc.createElement('span');
+    span.textContent = 'Printed sentence';
+    textLayer.append(span);
+    page.prepend(textLayer);
+    Object.assign(f.doc.defaultView!.Range.prototype, {
+      getClientRects: () => [
+        { left: 50, right: 200, top: 100, bottom: 114, width: 150, height: 14 },
+      ],
+    });
+    const button = f.doc.querySelector<HTMLButtonElement>('.pfs-highlight-button')!;
+    assert.ok(button, 'highlight button sits in the toolbar');
+    assert.equal(button.disabled, true, 'disabled without a text selection');
+    const select = () => {
+      const range = f.doc.createRange();
+      range.selectNodeContents(span);
+      f.doc.getSelection()!.removeAllRanges();
+      f.doc.getSelection()!.addRange(range);
+    };
+    // jsdom reports selection changes asynchronously; wait until the button is ready.
+    const ready = async () => {
+      for (let i = 0; i < 100 && button.disabled; i++) {
+        await pause(5);
+      }
+      assert.equal(button.disabled, false);
+    };
+    select();
+    await ready();
+    // Pick blue from the colour menu: with text selected this highlights immediately.
+    f.tool('Highlight color');
+    // The menu is a document-level portal: inside the scrolling toolbar it would be clipped.
+    const menu = f.doc.querySelector<HTMLElement>('.pfs-highlight-colors')!;
+    assert.equal(menu.parentElement, f.doc.body);
+    assert.equal(f.doc.querySelector('.pdf-form-studio-toolbar .pfs-highlight-colors'), null);
+    const blue = f.doc.querySelectorAll<HTMLButtonElement>(
+      '.pfs-highlight-colors .pfs-mark-swatch',
+    )[2]!;
+    f.pointer(blue, 'pointerdown');
+    blue.click();
+    assert.equal(f.doc.querySelector('.pfs-highlight-colors'), null);
+    assert.deepEqual(
+      f.session.snapshot.marks!.map((mark) => mark.color),
+      [[0.45, 0.75, 1]],
+    );
+    // Pressing the main button on that text again removes the highlight (toggle).
+    const press = (element: HTMLElement) => {
+      f.pointer(element, 'pointerdown');
+      element.focus();
+      element.click();
+    };
+    select();
+    await ready();
+    press(button);
+    assert.equal(f.session.snapshot.marks!.length, 0);
+    // The main button reuses the chosen colour on unhighlighted text.
+    select();
+    await ready();
+    press(button);
+    assert.deepEqual(
+      f.session.snapshot.marks!.map((mark) => mark.color),
+      [[0.45, 0.75, 1]],
+    );
+    // Highlight + comment on highlighted text opens its comment box.
+    select();
+    await ready();
+    press(f.doc.querySelector<HTMLButtonElement>('button[aria-label="Highlight and comment"]')!);
+    assert.ok(f.doc.querySelector('.pfs-mark-popover textarea'));
+    assert.equal(f.session.snapshot.marks!.length, 1);
+    // Underline and strikethrough buttons add red lines; pressing again removes them.
+    f.doc.querySelector<HTMLButtonElement>('.pfs-mark-done')?.click();
+    for (const label of ['Underline selected text', 'Strike through selected text']) {
+      select();
+      await ready();
+      press(f.doc.querySelector<HTMLButtonElement>(`button[aria-label="${label}"]`)!);
+    }
+    assert.deepEqual(
+      f.session.snapshot.marks!.map((mark) => [mark.kind, mark.color]),
+      [
+        ['highlight', [0.45, 0.75, 1]],
+        ['underline', [0.85, 0.15, 0.15]],
+        ['strikeout', [0.85, 0.15, 0.15]],
+      ],
+    );
+    select();
+    await ready();
+    press(f.doc.querySelector<HTMLButtonElement>('button[aria-label="Underline selected text"]')!);
+    assert.deepEqual(
+      f.session.snapshot.marks!.map((mark) => mark.kind),
+      ['highlight', 'strikeout'],
+    );
+  } finally {
+    f.dispose();
+  }
+});
+
+test('pressing highlight again on highlighted text removes that highlight', async () => {
+  const f = await fixture();
+  try {
+    const page = f.doc.querySelector<HTMLElement>('#page')!;
+    const textLayer = f.doc.createElement('div');
+    textLayer.className = 'textLayer pfs-text-layer';
+    const span = f.doc.createElement('span');
+    span.textContent = 'Printed sentence';
+    textLayer.append(span);
+    page.prepend(textLayer);
+    let rects = [{ left: 50, right: 200, top: 100, bottom: 114, width: 150, height: 14 }];
+    Object.assign(f.doc.defaultView!.Range.prototype, { getClientRects: () => rects });
+    const button = f.doc.querySelector<HTMLButtonElement>('.pfs-highlight-button')!;
+    const select = async () => {
+      const range = f.doc.createRange();
+      range.selectNodeContents(span);
+      f.doc.getSelection()!.removeAllRanges();
+      f.doc.getSelection()!.addRange(range);
+      f.pointer(span, 'pointerup');
+      for (let i = 0; i < 100 && button.disabled; i++) {
+        await pause(5);
+      }
+      await pause(5);
+    };
+    const press = (element: HTMLElement) => {
+      f.pointer(element, 'pointerdown');
+      element.focus();
+      element.click();
+    };
+    await select();
+    assert.equal(button.getAttribute('aria-pressed'), 'false');
+    press(button);
+    assert.equal(f.session.snapshot.marks!.length, 1);
+
+    // Same text again: the button shows pressed, the bar offers removing, pressing removes.
+    await select();
+    assert.equal(button.getAttribute('aria-pressed'), 'true');
+    assert.ok(f.doc.querySelector('.pfs-selection-bar .pfs-mark-remove-button'));
+    press(button);
+    assert.equal(f.session.snapshot.marks!.length, 0);
+
+    // Partial removal keeps the rest; undo brings the removed part back.
+    await select();
+    press(button);
+    rects = [{ left: 120, right: 200, top: 100, bottom: 114, width: 80, height: 14 }];
+    await select();
+    press(f.doc.querySelector<HTMLButtonElement>('.pfs-selection-bar .pfs-mark-remove-button')!);
+    assert.deepEqual(f.session.snapshot.marks![0]!.quads, [[50, 686, 120, 700]]);
+    f.session.undoStroke();
+    assert.deepEqual(f.session.snapshot.marks![0]!.quads, [[50, 686, 200, 700]]);
+
+    // A different colour from the bar re-colours instead of removing.
+    rects = [{ left: 50, right: 200, top: 100, bottom: 114, width: 150, height: 14 }];
+    await select();
+    press(f.doc.querySelectorAll<HTMLButtonElement>('.pfs-selection-bar .pfs-mark-swatch')[1]!);
+    assert.deepEqual(
+      f.session.snapshot.marks!.map((mark) => mark.color),
+      [[0.45, 0.9, 0.45]],
+    );
+    // "Highlight and comment" on highlighted text opens the existing comment.
+    await select();
+    press(f.doc.querySelector<HTMLButtonElement>('.pfs-selection-bar .pfs-mark-comment-button')!);
+    assert.equal(f.session.snapshot.marks!.length, 1);
+    assert.ok(f.doc.querySelector('.pfs-mark-popover'));
+  } finally {
+    f.dispose();
+  }
+});
+
+test('shapes are drawn by dragging, then selected, moved, resized, restyled and deleted', async () => {
+  const f = await fixture();
+  try {
+    const layer = f.doc.querySelector<HTMLElement>('.pdf-form-studio-layer')!;
+    // Changing only colour (or style/thickness) and clicking outside keeps the shape tool active.
+    f.tool('Shape options');
+    const pick = (label: string) => {
+      const element = f.doc.querySelector<HTMLButtonElement>(
+        `.pfs-shape-menu [aria-label="${label}"]`,
+      )!;
+      assert.ok(element, label);
+      f.pointer(element, 'pointerdown');
+      element.click();
+    };
+    pick('Red');
+    f.pointer(layer, 'pointerdown', 120, 120);
+    f.pointer(layer, 'pointermove', 160, 160);
+    f.pointer(layer, 'pointerup', 160, 160);
+    assert.equal(f.doc.querySelector('.pfs-shape-menu'), null, 'menu closes on outside page click');
+    assert.equal(layer.dataset.tool, 'shape', 'shape tool stays active after changing options');
+    assert.equal(f.session.snapshot.shapes?.length ?? 0, 0, 'dismissing click does not draw');
+
+    // Choose "Ellipse, filled, blue, 4 pt" in the shape menu.
+    f.tool('Shape options');
+    pick('Ellipse');
+    pick('Filled');
+    pick('Blue');
+    pick('4 pt line');
+    f.pointer(f.doc.body, 'pointerdown');
+    assert.equal(f.doc.querySelector('.pfs-shape-menu'), null, 'menu closes on outside click');
+    assert.equal(layer.dataset.tool, 'shape');
+
+    // Drag from (100,100) to (200,160) in viewport pixels = PDF y flipped on a 800 pt page.
+    f.pointer(layer, 'pointerdown', 100, 100);
+    f.pointer(layer, 'pointermove', 200, 160);
+    assert.ok(f.doc.querySelector('.pfs-shape.is-preview ellipse'), 'live preview while dragging');
+    f.pointer(layer, 'pointerup', 200, 160);
+    const [ellipse] = f.session.snapshot.shapes!;
+    assert.deepEqual(
+      [ellipse!.kind, ellipse!.box, ellipse!.fill, ellipse!.color, ellipse!.width],
+      ['ellipse', [100, 640, 200, 700], [0.15, 0.4, 0.85], [0.15, 0.4, 0.85], 4],
+    );
+    // Like Word: the new shape is selected, with handles, and the select tool is back.
+    assert.equal(layer.dataset.tool, 'select');
+    assert.equal(f.doc.querySelectorAll('.pfs-shape-handle:not(.pfs-shape-rotate)').length, 4);
+
+    // Drag the shape by 20/10 px.
+    const hit = f.doc.querySelector('.pfs-shape-hit')!;
+    // Pressing repaints the selection, so later events come from wherever the pointer is.
+    f.pointer(hit, 'pointerdown', 150, 130);
+    f.pointer(f.doc.body, 'pointermove', 170, 140);
+    // Autosave waits while a shape is held, like a pen stroke.
+    f.session.scheduleAutosave(20, 10_000);
+    await pause(50);
+    assert.equal(f.writes(), 0);
+    f.pointer(f.doc.body, 'pointerup', 170, 140);
+    assert.deepEqual(f.session.snapshot.shapes![0]!.box, [120, 630, 220, 690]);
+    f.session.scheduleAutosave(20, 10_000);
+    await pause(60);
+    assert.equal(f.writes(), 1);
+    // Leaving the window mid-drag cancels it instead of deferring autosave forever.
+    f.pointer(f.doc.querySelector('.pfs-shape-hit')!, 'pointerdown', 170, 140);
+    f.pointer(f.doc.body, 'pointermove', 180, 150);
+    f.doc.defaultView!.dispatchEvent(new f.doc.defaultView!.Event('blur'));
+    f.pointer(f.doc.body, 'pointerup', 180, 150);
+    assert.deepEqual(f.session.snapshot.shapes![0]!.box, [120, 630, 220, 690]);
+    // Escape cancels a drag too.
+    f.pointer(f.doc.querySelector('.pfs-shape-hit')!, 'pointerdown', 170, 140);
+    f.pointer(f.doc.body, 'pointermove', 190, 160);
+    f.doc.body.dispatchEvent(f.key('Escape'));
+    f.pointer(f.doc.body, 'pointerup', 190, 160);
+    assert.deepEqual(f.session.snapshot.shapes![0]!.box, [120, 630, 220, 690]);
+    f.pointer(f.doc.querySelector('.pfs-shape-hit')!, 'pointerdown', 170, 140);
+    f.pointer(f.doc.body, 'pointerup', 170, 140);
+    // Resize from the south-east handle.
+    const se = f.doc.querySelector('.pfs-shape-handle[data-handle="se"]')!;
+    f.pointer(se, 'pointerdown', 220, 170);
+    f.pointer(f.doc.body, 'pointermove', 260, 200);
+    f.pointer(f.doc.body, 'pointerup', 260, 200);
+    assert.deepEqual(f.session.snapshot.shapes![0]!.box, [120, 600, 260, 690]);
+    // Arrow keys nudge the selected shape instead of turning pages.
+    const right = f.key('ArrowRight', { shiftKey: true });
+    f.doc.body.dispatchEvent(right);
+    assert.equal(right.defaultPrevented, true);
+    assert.deepEqual(f.session.snapshot.shapes![0]!.box, [130, 600, 270, 690]);
+    // Restyle the selected shape from the menu: outline only, red.
+    f.tool('Shape options');
+    pick('Outline only');
+    pick('Red');
+    assert.equal(f.session.snapshot.shapes![0]!.fill, undefined);
+    assert.deepEqual(f.session.snapshot.shapes![0]!.color, [0.85, 0.15, 0.15]);
+    // Any colour from the picker and any thickness in range (slider + double-click edit).
+    const customWrap = f.doc.querySelector<HTMLElement>('.pfs-shape-menu .pfs-custom-color')!;
+    const custom = customWrap.querySelector<HTMLInputElement>('input[type="color"]')!;
+    custom.value = '#336699';
+    custom.dispatchEvent(new f.doc.defaultView!.Event('change'));
+    assert.deepEqual(f.session.snapshot.shapes![0]!.color, [0.2, 0.4, 0.6]);
+    assert.equal(customWrap.classList.contains('is-custom'), true);
+    const widthSlider = f.doc.querySelector<HTMLInputElement>(
+      '.pfs-shape-menu input[aria-label="Custom thickness"]',
+    )!;
+    widthSlider.value = '800';
+    widthSlider.dispatchEvent(new f.doc.defaultView!.Event('input'));
+    assert.equal(
+      f.session.snapshot.shapes![0]!.width,
+      4,
+      'slider drag previews without committing',
+    );
+    widthSlider.dispatchEvent(new f.doc.defaultView!.Event('change'));
+    const slidWidth = f.session.snapshot.shapes![0]!.width;
+    assert.ok(slidWidth > 4);
+    f.session.undoStroke();
+    assert.equal(f.session.snapshot.shapes![0]!.width, 4, 'slider drag commits one undoable edit');
+    const thicknessWrap = f.doc.querySelector<HTMLElement>(
+      '.pfs-shape-menu .pfs-widths .pfs-size-value-wrap',
+    )!;
+    const editThickness = (text: string) => {
+      thicknessWrap.dispatchEvent(new f.doc.defaultView!.MouseEvent('dblclick', { bubbles: true }));
+      const edit = thicknessWrap.querySelector<HTMLInputElement>('.pfs-size-edit')!;
+      edit.value = text;
+      edit.dispatchEvent(f.key('Enter'));
+    };
+    editThickness('60');
+    assert.equal(f.session.snapshot.shapes![0]!.width, 4, 'out of range is rejected');
+    editThickness('7,5');
+    assert.equal(f.session.snapshot.shapes![0]!.width, 7.5);
+    pick('4 pt line');
+    pick('Red');
+    f.pointer(f.doc.querySelector('.pfs-shape-hit')!, 'pointerdown', 130, 150);
+    f.pointer(f.doc.body, 'pointerup', 130, 150);
+
+    // An arrow, with Shift snapping to 45°.
+    f.tool('Shape options');
+    pick('Arrow');
+    f.pointer(f.doc.body, 'pointerdown');
+    f.pointer(layer, 'pointerdown', 300, 300);
+    f.pointer(layer, 'pointermove', 400, 310, true);
+    f.pointer(layer, 'pointerup', 400, 310, true);
+    const arrow = f.session.snapshot.shapes![1]!;
+    assert.equal(arrow.kind, 'arrow');
+    assert.ok(Math.abs(arrow.end![1] - arrow.start![1]) < 0.001, 'snapped horizontal');
+    assert.ok(f.doc.querySelector('.pfs-shape polygon'), 'arrow head painted');
+
+    // Delete removes the selected shape; undo brings it back; the PDF keeps both.
+    const del = f.key('Delete');
+    f.doc.body.dispatchEvent(del);
+    assert.equal(f.session.snapshot.shapes!.length, 1);
+    f.session.undoStroke();
+    assert.equal(f.session.snapshot.shapes!.length, 2);
+    await f.session.save();
+    const document = await getDocument({ data: f.bytes().slice() }).promise;
+    const annotations = await (await document.getPage(1)).getAnnotations();
+    assert.deepEqual(
+      annotations.map((item) => item.subtype),
+      ['Circle', 'Line'],
+    );
+    await document.destroy();
+  } finally {
+    f.dispose();
+  }
+});
+
+test('a dash pasted from Word (U+F02D) is replaced in place and the text box saves', async () => {
+  const f = await fixture();
+  try {
+    const field = f.session.add(1, [80, 500, 400, 640], 14, true);
+    f.editor.refresh();
+    const input = f.doc.querySelector<HTMLTextAreaElement>(`[data-pdf-field="${field.name}"]`)!;
+    input.focus();
+    input.value = ' Punkt eins\n Punkt zwei';
+    input.setSelectionRange(5, 5);
+    input.dispatchEvent(new f.doc.defaultView!.Event('input'));
+    assert.equal(input.value, '– Punkt eins\n• Punkt zwei');
+    assert.equal(input.selectionStart, 5, 'caret stays where it was');
+    await f.session.save();
+    assert.equal(f.session.status, 'saved');
+    const saved = (await PDFDocument.load(f.bytes())).getForm().getTextField(field.name);
+    assert.equal(saved.getText(), '– Punkt eins\n• Punkt zwei');
+    // An unknown special-font symbol still stops the save, with a clear explanation.
+    f.session.setValue(field.name, 'Symbol ');
+    await assert.rejects(f.session.save(), /special-font symbol \(U\+F0FC/);
+  } finally {
+    f.dispose();
+  }
+});
+
+test('a selected rectangle turns with its rotation handle, snapping with Shift', async () => {
+  const f = await fixture();
+  try {
+    const shape = f.session.addShape({
+      page: 1,
+      kind: 'rectangle',
+      box: [100, 640, 200, 700],
+      color: [0.85, 0.15, 0.15],
+      width: 2,
+    });
+    f.editor.refresh();
+    // Select it, then drag the round handle above the top edge to the right of the centre.
+    f.pointer(f.doc.querySelector('.pfs-shape-hit')!, 'pointerdown', 101, 130);
+    f.pointer(f.doc.body, 'pointerup', 101, 130);
+    const knob = f.doc.querySelector('.pfs-shape-rotate')!;
+    assert.ok(knob, 'rotation handle shown');
+    f.pointer(knob, 'pointerdown', 150, 76);
+    f.pointer(f.doc.body, 'pointermove', 250, 131);
+    assert.match(
+      f.doc.querySelector('.pfs-shape')!.getAttribute('transform') ?? '',
+      /rotate\(/,
+      'live preview while turning',
+    );
+    f.pointer(f.doc.body, 'pointerup', 250, 131);
+    // Pointer right of the centre on screen: turned a quarter clockwise, about -90° in PDF terms.
+    const turned = f.session.snapshot.shapes![0]!.rotation!;
+    assert.ok(Math.abs(turned + 90) < 1, String(turned));
+    // Shift snaps to 15° steps.
+    const again = f.doc.querySelector('.pfs-shape-rotate')!;
+    f.pointer(again, 'pointerdown', 0, 0);
+    f.pointer(f.doc.body, 'pointermove', 236, 175, true);
+    f.pointer(f.doc.body, 'pointerup', 236, 175, true);
+    assert.ok(Number.isInteger(f.session.snapshot.shapes![0]!.rotation! / 15), 'snapped to 15°');
+    // The box itself is unchanged by turning, undo restores the angle, and it saves.
+    assert.deepEqual(f.session.snapshot.shapes![0]!.box, [100, 640, 200, 700]);
+    f.session.undoStroke();
+    assert.ok(Math.abs(f.session.snapshot.shapes![0]!.rotation! + 90) < 1);
+    await f.session.save();
+    const saved = (await readTextPdf(f.bytes())).shapes!;
+    assert.equal(saved[0]!.id, shape.id);
+    assert.ok(Math.abs(saved[0]!.rotation! + 90) < 1);
+  } finally {
+    f.dispose();
+  }
+});
+
+test('the right-click menu copies, pastes, turns, flips, locks and deletes shapes', async () => {
+  const f = await fixture();
+  const menu = (target: Element, x: number, y: number) => {
+    target.dispatchEvent(
+      new f.doc.defaultView!.MouseEvent('contextmenu', {
+        bubbles: true,
+        cancelable: true,
+        clientX: x,
+        clientY: y,
+      }),
+    );
+    const items = (globalThis as { lastMenu?: { items: MenuItem[] } }).lastMenu!.items;
+    return (title: string) => {
+      const item = items.find((entry) => entry.title === title);
+      assert.ok(item, `${title} in ${items.map((entry) => entry.title).join(', ')}`);
+      return item;
+    };
+  };
+  type MenuItem = { title: string; disabled: boolean; checked?: boolean; click: () => void };
+  try {
+    f.session.addShape({
+      page: 1,
+      kind: 'rectangle',
+      box: [100, 640, 200, 700],
+      color: [0.85, 0.15, 0.15],
+      width: 2,
+    });
+    f.session.addShape({
+      page: 1,
+      kind: 'arrow',
+      start: [300, 500],
+      end: [400, 500],
+      color: [0.15, 0.4, 0.85],
+      width: 2,
+    });
+    f.editor.refresh();
+    const [rect, arrow] = f.session.snapshot.shapes!;
+    // Rotate right is a quarter turn clockwise (-90° in PDF terms); flipping mirrors it.
+    let pick = menu(f.doc.querySelector(`[data-shape-id="${rect!.id}"] .pfs-shape-hit`)!, 101, 130);
+    pick('Rotate right 90°').click();
+    assert.equal(f.session.snapshot.shapes![0]!.rotation, -90);
+    pick = menu(f.doc.querySelector(`[data-shape-id="${rect!.id}"] .pfs-shape-hit`)!, 150, 130);
+    pick('Flip horizontally').click();
+    assert.equal(f.session.snapshot.shapes![0]!.rotation, 90);
+    // Lines turn and mirror their end points around the middle.
+    pick = menu(f.doc.querySelector(`[data-shape-id="${arrow!.id}"] .pfs-shape-hit`)!, 350, 300);
+    pick('Rotate left 90°').click();
+    assert.deepEqual(f.session.snapshot.shapes![1]!.start, [350, 450]);
+    assert.deepEqual(f.session.snapshot.shapes![1]!.end, [350, 550]);
+    pick = menu(f.doc.querySelector(`[data-shape-id="${arrow!.id}"] .pfs-shape-hit`)!, 350, 300);
+    pick('Flip vertically').click();
+    assert.deepEqual(f.session.snapshot.shapes![1]!.start, [350, 550]);
+    // Copy, then paste on the empty page where the click was: the top-left lands there.
+    pick = menu(f.doc.querySelector(`[data-shape-id="${arrow!.id}"] .pfs-shape-hit`)!, 350, 300);
+    pick('Copy').click();
+    const layer = f.doc.querySelector<HTMLElement>('#page .pdf-form-studio-layer')!;
+    pick = menu(layer, 50, 700);
+    pick('Paste').click();
+    const pasted = f.session.snapshot.shapes![2]!;
+    assert.deepEqual(
+      [pasted.start, pasted.end],
+      [
+        [50, 100],
+        [50, 0],
+      ],
+    );
+    // Locked shapes cannot be deleted or changed until unlocked; the lock is saved.
+    pick = menu(f.doc.querySelector(`[data-shape-id="${rect!.id}"] .pfs-shape-hit`)!, 150, 130);
+    pick('Lock').click();
+    pick = menu(f.doc.querySelector(`[data-shape-id="${rect!.id}"] .pfs-shape-hit`)!, 150, 130);
+    const lockedItems = (globalThis as { lastMenu?: { items: { title: string }[] } }).lastMenu!
+      .items;
+    assert.deepEqual(
+      lockedItems.map((item) => item.title),
+      ['Copy', 'Paste', 'Duplicate', 'Unlock'],
+      'locked shapes only offer copying and unlocking',
+    );
+    assert.throws(() => f.session.deleteShape(rect!.id), /locked/);
+    assert.equal(f.doc.querySelectorAll('.pfs-shape-handle').length, 0, 'no handles while locked');
+    await f.session.save();
+    const saved = (await readTextPdf(f.bytes())).shapes!;
+    assert.equal(saved.length, 3);
+    assert.equal(saved[0]!.locked, true);
+    pick = menu(f.doc.querySelector(`[data-shape-id="${rect!.id}"] .pfs-shape-hit`)!, 150, 130);
+    pick('Unlock').click();
+    pick = menu(f.doc.querySelector(`[data-shape-id="${rect!.id}"] .pfs-shape-hit`)!, 150, 130);
+    pick('Delete').click();
+    assert.equal(f.session.snapshot.shapes!.length, 2);
+    // On the empty page: add a note, then recolour it from its own menu.
+    pick = menu(layer, 500, 100);
+    pick('Note here').click();
+    const note = f.session.snapshot.marks!.at(-1)!;
+    assert.equal(note.kind, 'note');
+    f.editor.refresh();
+    pick = menu(f.doc.querySelector(`button[data-mark-id="${note.id}"]`)!, 500, 100);
+    pick('Green').click();
+    assert.deepEqual(f.session.snapshot.marks!.at(-1)!.color, [0.45, 0.9, 0.45]);
+  } finally {
+    f.dispose();
+  }
+});
+
+test('the right-click menu copies a text box to the clicked spot and Ctrl+D duplicates shapes', async () => {
+  const f = await fixture();
+  const items = () =>
+    (globalThis as { lastMenu?: { items: { title: string; click: () => void }[] } }).lastMenu!
+      .items;
+  const open = (target: Element, x: number, y: number) =>
+    target.dispatchEvent(
+      new f.doc.defaultView!.MouseEvent('contextmenu', {
+        bubbles: true,
+        cancelable: true,
+        clientX: x,
+        clientY: y,
+      }),
+    );
+  try {
+    const field = f.session.add(1, [80, 500, 340, 540], 14, true);
+    f.session.setValue(field.name, 'Copy me');
+    f.editor.refresh();
+    open(f.doc.querySelector('.pdf-form-studio-box')!, 100, 280);
+    assert.deepEqual(
+      items().map((item) => item.title),
+      [
+        'Edit text',
+        'Properties…',
+        'Cut',
+        'Copy',
+        'Paste',
+        'Duplicate',
+        'Select all on page',
+        'Delete',
+      ],
+    );
+    items()
+      .find((item) => item.title === 'Copy')!
+      .click();
+    open(f.doc.querySelector('#page .pdf-form-studio-layer')!, 200, 100);
+    items()
+      .find((item) => item.title === 'Paste')!
+      .click();
+    const copy = f.session.snapshot.fields.at(-1)!;
+    assert.notEqual(copy.name, field.name);
+    assert.equal(copy.value, 'Copy me');
+    assert.deepEqual(copy.widgets[0]!.rect, [200, 660, 460, 700]);
+    // Ctrl+D on a selected shape duplicates it, slightly offset, and selects the copy.
+    const shape = f.session.addShape({
+      page: 1,
+      kind: 'ellipse',
+      box: [100, 100, 160, 140],
+      color: [0.1, 0.1, 0.1],
+      width: 1,
+    });
+    f.editor.refresh();
+    f.pointer(
+      f.doc.querySelector(`[data-shape-id="${shape.id}"] .pfs-shape-hit`)!,
+      'pointerdown',
+      130,
+      680,
+    );
+    f.pointer(f.doc.body, 'pointerup', 130, 680);
+    f.doc.body.dispatchEvent(f.key('d', { ctrlKey: true }));
+    const shapes = f.session.snapshot.shapes!;
+    assert.equal(shapes.length, 2);
+    assert.deepEqual(shapes[1]!.box, [112, 88, 172, 128]);
+    // A cut shape goes to the shared object clipboard and pastes back from the page menu.
+    f.doc.body.dispatchEvent(f.key('x', { ctrlKey: true }));
+    assert.equal(f.session.snapshot.shapes!.length, 1);
+    open(f.doc.querySelector('#page .pdf-form-studio-layer')!, 300, 300);
+    items()
+      .find((item) => item.title === 'Paste')!
+      .click();
+    assert.equal(f.session.snapshot.shapes!.length, 2);
+  } finally {
+    f.dispose();
+  }
+});
+
+test('pasted pictures are placed, moved, resized, turned, locked and saved', async () => {
+  const f = await fixture();
+  try {
+    const layer = f.doc.querySelector<HTMLElement>('#page .pdf-form-studio-layer')!;
+    // A 200 × 100 px screenshot pasted onto the page becomes a 150 × 75 pt picture.
+    const paste = new f.doc.defaultView!.Event('paste', { bubbles: true, cancelable: true });
+    const file = new f.doc.defaultView!.File([png(200, 100)], 'shot.png', { type: 'image/png' });
+    // A paste is dropped when focus moves before the picture has been read.
+    const stale = new f.doc.defaultView!.Event('paste', { bubbles: true, cancelable: true });
+    Object.defineProperty(stale, 'clipboardData', { value: { files: [file] } });
+    layer.dispatchEvent(stale);
+    const elsewhere = f.doc.body.appendChild(f.doc.createElement('input'));
+    elsewhere.focus();
+    await pause(20);
+    assert.equal(f.session.snapshot.images?.length ?? 0, 0);
+    elsewhere.remove();
+    Object.defineProperty(paste, 'clipboardData', { value: { files: [file] } });
+    layer.dispatchEvent(paste);
+    assert.equal(paste.defaultPrevented, true);
+    await pause(20);
+    const [image] = f.session.snapshot.images!;
+    assert.deepEqual(image!.box, [225, 362.5, 375, 437.5], 'centred on the page');
+    assert.equal(f.doc.querySelectorAll('.pfs-image.is-selected .pfs-image-handle').length, 4);
+    // Drag it; then the south-east handle resizes in proportion (Shift frees it).
+    f.pointer(f.doc.querySelector('.pfs-image')!, 'pointerdown', 300, 400);
+    f.pointer(f.doc.body, 'pointermove', 280, 380);
+    f.pointer(f.doc.body, 'pointerup', 280, 380);
+    assert.deepEqual(f.session.snapshot.images![0]!.box, [205, 382.5, 355, 457.5]);
+    f.pointer(f.doc.querySelector('.pfs-image-handle.is-se')!, 'pointerdown', 355, 417.5);
+    f.pointer(f.doc.body, 'pointerup', 505, 492.5);
+    assert.deepEqual(f.session.snapshot.images![0]!.box, [205, 307.5, 505, 457.5]);
+    // Ctrl+D duplicates; Delete removes the selected copy.
+    f.doc.body.dispatchEvent(f.key('d', { ctrlKey: true }));
+    assert.equal(f.session.snapshot.images!.length, 2);
+    f.doc.body.dispatchEvent(f.key('Delete'));
+    assert.equal(f.session.snapshot.images!.length, 1);
+    // The right-click menu turns it a quarter clockwise about its centre, then locks it.
+    const menu = (title: string) => {
+      f.doc
+        .querySelector('.pfs-image')!
+        .dispatchEvent(
+          new f.doc.defaultView!.MouseEvent('contextmenu', { bubbles: true, cancelable: true }),
+        );
+      const items = (globalThis as { lastMenu?: { items: { title: string; click(): void }[] } })
+        .lastMenu!.items;
+      items.find((item) => item.title === title)!.click();
+    };
+    menu('Rotate right 90°');
+    const turned = f.session.snapshot.images![0]!;
+    assert.deepEqual([turned.box, turned.rotation], [[280, 232.5, 430, 532.5], 270]);
+    assert.match(f.doc.querySelector<HTMLElement>('.pfs-image img')!.style.transform, /90deg/);
+    menu('Lock');
+    f.pointer(f.doc.querySelector('.pfs-image')!, 'pointerdown', 350, 400);
+    f.pointer(f.doc.body, 'pointerup', 300, 300);
+    assert.deepEqual(f.session.snapshot.images![0]!.box, turned.box, 'locked pictures stay put');
+    await f.session.save();
+    const saved = (await readTextPdf(f.bytes())).images!;
+    assert.deepEqual([saved.length, saved[0]!.rotation, saved[0]!.locked], [1, 270, true]);
+  } finally {
+    f.dispose();
+  }
+});
+
+test('the right-click menu deletes several selected drawings', async () => {
+  const f = await fixture();
+  try {
+    for (const x of [230, 330]) {
+      f.session.addStroke(
+        1,
+        'scribble',
+        [
+          [x, 580],
+          [x + 30, 620],
+          [x + 60, 580],
+        ],
+        2,
+      );
+    }
+    f.editor.refresh();
+    const page = f.doc.querySelector('#page')!;
+    f.pointer(page, 'pointerdown', 210, 160);
+    f.pointer(page, 'pointermove', 410, 240);
+    f.pointer(page, 'pointerup', 410, 240);
+    page.dispatchEvent(
+      new f.doc.defaultView!.MouseEvent('contextmenu', {
+        bubbles: true,
+        cancelable: true,
+        clientX: 260,
+        clientY: 180,
+      }),
+    );
+    const items = (globalThis as { lastMenu?: { items: { title: string; click(): void }[] } })
+      .lastMenu!.items;
+    const remove = items.find((item) => item.title === 'Delete 2 objects');
+    assert.ok(remove, items.map((item) => item.title).join(', '));
+    // Clicking the menu item is a pointerdown outside the editor, which clears the selection.
+    f.pointer(f.doc.body, 'pointerdown', 5, 5);
+    remove.click();
+    assert.equal(f.session.snapshot.strokes.length, 0);
+  } finally {
+    f.dispose();
+  }
+});
+
+test('the group menu aligns and distributes objects and puts Delete last, as a warning', async () => {
+  const f = await fixture();
+  try {
+    const boxes = [
+      [60, 600, 160, 630],
+      [250, 500, 330, 530],
+      [420, 400, 560, 430],
+    ].map((rect, i) => {
+      const field = f.session.add(1, rect as [number, number, number, number], 12, true);
+      f.session.setValue(field.name, `Box ${i}`);
+      return field.name;
+    });
+    f.editor.refresh();
+    const page = f.doc.querySelector('#page')!;
+    f.pointer(page, 'pointerdown', 20, 120);
+    f.pointer(page, 'pointermove', 590, 420);
+    f.pointer(page, 'pointerup', 590, 420);
+    const open = () => {
+      f.doc
+        .querySelector('.pdf-form-studio-box')!
+        .dispatchEvent(
+          new f.doc.defaultView!.MouseEvent('contextmenu', { bubbles: true, cancelable: true }),
+        );
+      return (
+        globalThis as {
+          lastMenu?: { items: { title: string; warning?: boolean; click(): void }[] };
+        }
+      ).lastMenu!.items;
+    };
+    const items = open();
+    assert.equal(items.at(-1)!.title, 'Delete 3 objects');
+    assert.equal(items.at(-1)!.warning, true);
+    items.find((item) => item.title === 'Align left')!.click();
+    const left = () =>
+      boxes.map(
+        (name) =>
+          f.session.snapshot.fields.find((field) => field.name === name)!.widgets[0]!.rect[0],
+      );
+    assert.deepEqual(left(), [60, 60, 60]);
+    open()
+      .find((item) => item.title === 'Align top')!
+      .click();
+    open()
+      .find((item) => item.title === 'Distribute vertically')!
+      .click();
+    // All tops aligned, so distributing vertically keeps them; one undo per action.
+    assert.deepEqual(
+      boxes.map(
+        (name) =>
+          f.session.snapshot.fields.find((field) => field.name === name)!.widgets[0]!.rect[3],
+      ),
+      [630, 630, 630],
+    );
+    f.session.undoStroke();
+    f.session.undoStroke();
+    assert.deepEqual(left(), [60, 250, 420]);
+  } finally {
+    f.dispose();
+  }
+});
+
+test('custom size sliders advance on arrow keys, skip hidden edits on Tab, and release shape gestures on blur', async () => {
+  const f = await fixture();
+  try {
+    // Text popover: ArrowRight from 14 pt advances cleanly; Tab skips hidden .pfs-size-edit.
+    const box = f.session.add(1, [80, 580, 240, 620], 14, true);
+    f.session.setValue(box.name, 'Hello');
+    f.editor.refresh();
+    f.doc.querySelector<HTMLElement>('.pdf-form-studio-box')!.focus();
+    f.doc.querySelector<HTMLButtonElement>('.pfs-properties-button')!.click();
+    const popover = f.doc.querySelector<HTMLElement>('.pfs-tool-popover')!;
+    const textSlider = popover.querySelector<HTMLInputElement>('.pfs-size-slider')!;
+    const hiddenEdit = popover.querySelector<HTMLInputElement>('.pfs-size-edit')!;
+    assert.equal(hiddenEdit.hidden, true);
+    textSlider.focus();
+    textSlider.dispatchEvent(f.key('ArrowRight'));
+    assert.equal(f.session.snapshot.fields[0]!.fontSize, 14.5);
+    textSlider.dispatchEvent(f.key('ArrowLeft'));
+    assert.equal(f.session.snapshot.fields[0]!.fontSize, 14);
+    textSlider.dispatchEvent(f.key('Tab'));
+    assert.notEqual(f.doc.activeElement, textSlider, 'Tab must advance past the slider');
+    assert.notEqual(f.doc.activeElement, hiddenEdit, 'Tab must skip the hidden edit input');
+    popover.querySelector<HTMLButtonElement>('[aria-label="Close tool settings"]')!.click();
+
+    // Shape menu thickness slider: ArrowRight from 2 pt advances cleanly, and blur releases an active drag gesture.
+    const shape = f.session.addShape({
+      page: 1,
+      kind: 'rectangle',
+      box: [200, 500, 320, 580],
+      color: [0, 0, 0],
+      width: 2,
+    });
+    f.editor.refresh();
+    const shapeEl = f.doc.querySelector<HTMLElement>(
+      `[data-shape-id="${shape.id}"] .pfs-shape-hit`,
+    )!;
+    f.pointer(shapeEl, 'pointerdown', 260, 260);
+    f.pointer(f.doc.body, 'pointerup', 260, 260);
+    f.tool('Shape options');
+    const shapeMenu = f.doc.querySelector<HTMLElement>('.pfs-shape-menu')!;
+    const widthSlider = shapeMenu.querySelector<HTMLInputElement>('.pfs-size-slider')!;
+    widthSlider.focus();
+    widthSlider.dispatchEvent(f.key('ArrowRight'));
+    assert.equal(f.session.snapshot.shapes![0]!.width, 2.1);
+    widthSlider.dispatchEvent(f.key('ArrowLeft'));
+    assert.equal(f.session.snapshot.shapes![0]!.width, 2);
+
+    // Start dragging the shape thickness slider, then interrupt via window blur without pointerup.
+    widthSlider.value = '600';
+    widthSlider.dispatchEvent(new f.doc.defaultView!.Event('input', { bubbles: true }));
+    f.doc.defaultView!.dispatchEvent(new f.doc.defaultView!.Event('blur'));
+    assert.equal(f.session.snapshot.shapes![0]!.width, 2);
+    f.session.setValue(box.name, 'Autosave unlocked');
+    await Promise.race([
+      f.session.saveWhenIdle(),
+      pause(1000).then(() => {
+        throw new Error('Cancelled shape thickness drag blocked autosave');
+      }),
+    ]);
+    assert.equal(f.session.status, 'saved');
+  } finally {
+    f.dispose();
+  }
+});
+
+test('Copy PDF to clipboard button saves pending edits first and formats platform file buffers', async () => {
+  const mac = fileClipboardPayload('/Users/test/A & B <1>.pdf', 'darwin');
+  assert.equal(mac.format, 'NSFilenamesPboardType');
+  assert.match(
+    mac.buffer.toString('utf8'),
+    /<string>\/Users\/test\/A &amp; B &lt;1&gt;\.pdf<\/string>/,
+  );
+  const win = fileClipboardPayload('C:\\Vault\\My File.pdf', 'win32');
+  assert.equal(win.format, 'FileNameW');
+  assert.equal(win.buffer.toString('utf16le'), 'C:\\Vault\\My File.pdf\0');
+  const linux = fileClipboardPayload('/home/test/my file #1.pdf', 'linux');
+  assert.equal(linux.format, 'text/uri-list');
+  assert.equal(linux.buffer.toString('utf8'), 'file:///home/test/my%20file%20%231.pdf\r\n');
+
+  const f = await fixture();
+  const notices: string[] = [];
+  const host = globalThis as {
+    onNotice?: (text: string) => void;
+    lastClipboardBuffer?: { format: string; buffer: Buffer };
+  };
+  host.onNotice = (text) => notices.push(text);
+  host.lastClipboardBuffer = undefined;
+  try {
+    // Provide a FileSystemAdapter-compatible vault adapter on the editor's app instance.
+    const app = (f.editor as unknown as { app: { vault?: unknown } }).app;
+    const copyButton = f.doc.querySelector<HTMLButtonElement>(
+      'button[aria-label="Copy PDF to clipboard"]',
+    )!;
+    assert.ok(copyButton, 'Copy PDF to clipboard button must be present in toolbar');
+    const redoButton = f.doc.querySelector<HTMLButtonElement>('button[aria-label^="Redo"]')!;
+    assert.equal(redoButton.nextElementSibling, copyButton, 'button sits right after Redo');
+
+    // Attach a real stub adapter by reading it through the fixture's editor module via unsupported fallback first.
+    app.vault = { adapter: {} };
+    copyButton.click();
+    await pause(10);
+    assert.match(notices.at(-1) ?? '', /only supported on desktop/i);
+
+    // Now test dirty save before copy with a FileSystemAdapter instance.
+    const field = f.session.add(1, [60, 600, 240, 630], 14, true);
+    f.session.setValue(field.name, 'Saved before copy');
+    assert.equal(f.writes(), 0);
+    // Expose FileSystemAdapter on the bundled host for instanceof check:
+    const adapterCtor = (globalThis as { testFileSystemAdapter?: new (base: string) => unknown })
+      .testFileSystemAdapter!;
+    app.vault = { adapter: new adapterCtor('/vault') };
+    copyButton.click();
+    await pause(40);
+    assert.equal(f.writes(), 1, 'dirty session must save before copying the PDF');
+    const copied = (globalThis as { lastClipboardBuffer?: { format: string; buffer: Buffer } })
+      .lastClipboardBuffer;
+    assert.equal(copied?.format, 'text/uri-list');
+    assert.equal(copied?.buffer.toString('utf8'), 'file:///vault/folder/sample%20&%20copy.pdf\r\n');
+    assert.equal(notices.at(-1), 'Copied PDF to clipboard.');
+  } finally {
+    delete host.onNotice;
+    delete host.lastClipboardBuffer;
     f.dispose();
   }
 });

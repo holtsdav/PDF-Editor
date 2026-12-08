@@ -20,11 +20,27 @@ import fontkit from '@pdf-lib/fontkit';
 import { multilineAppearance } from './text-appearance.ts';
 import { readInk, verifyInk, writeInk } from './ink-engine.ts';
 import type { InkStroke } from './ink-engine.ts';
-import { defaultColor, validColor, validSpacing } from './text-format.ts';
+import { defaultColor, isPrivateUse, validColor, validSpacing } from './text-format.ts';
 import type { FontFamily, PdfColor, PdfFonts, TextFormat } from './text-format.ts';
 import { referencedObjects, pruneReplacedObjects } from './object-references.ts';
-import { loadPdfDocument, pdfSaveOptions } from './pdf-load.ts';
+import { createYielder, displaySaveOptions, loadPdfDocument, pdfSaveOptions } from './pdf-load.ts';
 import { validRuledLayout } from './ruled-text.ts';
+import {
+  createPageLookup,
+  editableChoiceWidgets,
+  readChoices,
+  replacedChoiceAppearances,
+  verifyChoices,
+  writeChoices,
+} from './choice-engine.ts';
+import type { ChoiceField } from './choice-engine.ts';
+import { readMarks, stripMarks, verifyMarks, writeMarks } from './mark-engine.ts';
+import { fieldIndex } from './field-index.ts';
+import { readShapes, stripShapes, verifyShapes, writeShapes } from './shape-engine.ts';
+import type { PdfShape } from './shape-engine.ts';
+import { readImages, stripImages, verifyImages, writeImages } from './image-engine.ts';
+import type { PdfImage } from './image-engine.ts';
+import type { PdfMark } from './mark-engine.ts';
 import type { RuledLayout } from './ruled-text';
 
 export const FIELD_PREFIX = 'pdf-form-studio-';
@@ -61,8 +77,17 @@ export interface TextField {
 }
 export interface TextSnapshot {
   pages: Rect[];
+  /** Intrinsic /Rotate angle (0, 90, 180, or 270) for each page. */
+  pageRotations?: number[];
   fields: TextField[];
   strokes: InkStroke[];
+  /** Checkboxes, radio groups, dropdowns and list boxes. */
+  choices?: ChoiceField[];
+  /** Text highlights and comment notes made by this plugin. */
+  marks?: PdfMark[];
+  /** Rectangles, ellipses, lines and arrows made by this plugin. */
+  shapes?: PdfShape[];
+  images?: PdfImage[];
 }
 export interface AddedField {
   name: string;
@@ -87,6 +112,15 @@ export interface TextChanges {
   strokes: Map<string, InkStroke>;
   deletedStrokes: Set<string>;
   formats: Map<string, TextFormat>;
+  /** Choice field name to on-state/export value, or '' for off/none. */
+  choices?: Map<string, string>;
+  /** Added or changed highlights/notes by ID, and removed IDs. */
+  marks?: Map<string, PdfMark>;
+  deletedMarks?: Set<string>;
+  shapes?: Map<string, PdfShape>;
+  deletedShapes?: Set<string>;
+  images?: Map<string, PdfImage>;
+  deletedImages?: Set<string>;
 }
 export interface WrittenTextPdf {
   bytes: Uint8Array;
@@ -100,8 +134,20 @@ async function loadWritable(bytes: Uint8Array): Promise<PDFDocument> {
   if (acroForm?.has(PDFName.of('XFA'))) {
     throw new Error('XFA PDFs are read only in this version.');
   }
-  const pending = pdf.context.enumerateIndirectObjects().map(([, object]) => object);
-  const visited = new Set();
+  const byteRangeKey = PDFName.of('ByteRange');
+  const ftKey = PDFName.of('FT');
+  const typeKey = PDFName.of('Type');
+  const sigName = PDFName.of('Sig');
+  const pending: (PDFDict | PDFArray)[] = [];
+  for (const [, object] of pdf.context.enumerateIndirectObjects()) {
+    if (object instanceof PDFDict || object instanceof PDFArray) {
+      pending.push(object);
+    } else if (object instanceof PDFStream) {
+      pending.push(object.dict);
+    }
+  }
+  const visited = new Set<PDFDict | PDFArray>();
+  const maybeYield = createYielder();
   let visitedObjects = 0;
   while (pending.length) {
     const object = pending.pop()!;
@@ -109,22 +155,35 @@ async function loadWritable(bytes: Uint8Array): Promise<PDFDocument> {
       continue;
     }
     visited.add(object);
-    if (
-      object instanceof PDFDict &&
-      (object.has(PDFName.of('ByteRange')) ||
-        object.get(PDFName.of('FT'))?.toString() === '/Sig' ||
-        object.get(PDFName.of('Type'))?.toString() === '/Sig')
-    ) {
-      throw new Error('PDFs containing signature fields are read only in this version.');
-    }
     if (object instanceof PDFDict) {
-      pending.push(...object.values());
-    }
-    if (object instanceof PDFArray) {
-      pending.push(...object.asArray());
+      if (
+        object.has(byteRangeKey) ||
+        object.get(ftKey) === sigName ||
+        object.get(typeKey) === sigName
+      ) {
+        throw new Error('PDFs containing signature fields are read only in this version.');
+      }
+      for (const value of object.values()) {
+        if (value instanceof PDFDict || value instanceof PDFArray) {
+          pending.push(value);
+        } else if (value instanceof PDFStream) {
+          pending.push(value.dict);
+        }
+      }
+    } else {
+      for (const value of object.asArray()) {
+        if (value instanceof PDFDict || value instanceof PDFArray) {
+          pending.push(value);
+        } else if (value instanceof PDFStream) {
+          pending.push(value.dict);
+        }
+      }
     }
     if (++visitedObjects % 2000 === 0) {
-      await new Promise<void>((resolve) => globalThis.setTimeout(resolve, 0));
+      const pause = maybeYield();
+      if (pause) {
+        await pause;
+      }
     }
   }
   validateTree(pdf, pdf.catalog.lookup(PDFName.of('Pages')), 'page');
@@ -377,10 +436,9 @@ function originalFont(pdf: PDFDocument, field: PDFTextField): string | undefined
   return undefined;
 }
 
-/** Read editable forms and owned formatting while retaining stable widget identities and authored appearances. */
-export async function readTextPdf(bytes: Uint8Array): Promise<TextSnapshot> {
-  const pdf = await loadWritable(bytes);
+function extractSnapshot(pdf: PDFDocument): TextSnapshot {
   const pages = pdf.getPages();
+  const pageLookup = createPageLookup(pdf);
   const fields: TextField[] = [];
   for (const field of pdf.getForm().getFields()) {
     if (!(field instanceof PDFTextField)) {
@@ -390,16 +448,8 @@ export async function readTextPdf(bytes: Uint8Array): Promise<TextSnapshot> {
     const owned = ownedText(field);
     const widgets: TextWidget[] = [];
     for (const widget of field.acroField.getWidgets()) {
-      const pageIndex = pages.findIndex((page) => {
-        if (widget.P()?.toString() === page.ref.toString()) {
-          return true;
-        }
-        const annotations = page.node.Annots();
-        return (
-          annotations?.asArray().some((ref) => pdf.context.lookup(ref) === widget.dict) ?? false
-        );
-      });
-      if (pageIndex < 0) {
+      const pageNumber = pageLookup.pageNumber(widget);
+      if (pageNumber < 1) {
         throw new Error(`Cannot locate the page for field ${field.getName()}.`);
       }
       const { x, y, width, height } = widget.getRectangle();
@@ -414,7 +464,7 @@ export async function readTextPdf(bytes: Uint8Array): Promise<TextSnapshot> {
         14;
       const color = defaultColor(widgetDa ?? da);
       widgets.push({
-        page: pageIndex + 1,
+        page: pageNumber,
         rect: [x, y, x + width, y + height],
         rotation: characteristics?.getRotation() ?? 0,
         ...(!owned
@@ -474,7 +524,11 @@ export async function readTextPdf(bytes: Uint8Array): Promise<TextSnapshot> {
       readOnly: !editableText(field),
       owned,
       alignment:
-        field.getAlignment() === 1 ? 'center' : field.getAlignment() === 2 ? 'right' : 'left',
+        field.getAlignment() === TextAlignment.Center
+          ? 'center'
+          : field.getAlignment() === TextAlignment.Right
+            ? 'right'
+            : 'left',
       ...(!owned && size !== undefined && Number(size) === 0 ? { autoSize: true as const } : {}),
       maxLength: field.getMaxLength(),
       widgets,
@@ -503,9 +557,31 @@ export async function readTextPdf(bytes: Uint8Array): Promise<TextSnapshot> {
       const box = page.getCropBox();
       return [box.x, box.y, box.x + box.width, box.y + box.height];
     }),
+    pageRotations: pages.map((page) => ((page.getRotation().angle % 360) + 360) % 360),
     fields,
     strokes: readInk(pdf),
+    choices: readChoices(pdf, pageLookup),
+    marks: readMarks(pdf),
+    shapes: readShapes(pdf),
+    images: readImages(pdf),
   };
+}
+
+/** Read editable forms and owned formatting while retaining stable widget identities and authored appearances. */
+export async function readTextPdf(bytes: Uint8Array): Promise<TextSnapshot> {
+  return extractSnapshot(await loadWritable(bytes));
+}
+
+/** Parse once and build both the editable snapshot and, when overlays were stripped, the display copy. */
+export async function openTextPdf(
+  bytes: Uint8Array,
+): Promise<{ snapshot: TextSnapshot; displayBytes?: Uint8Array }> {
+  const pdf = await loadWritable(bytes);
+  const snapshot = extractSnapshot(pdf);
+  if (!stripDisplayOverlays(pdf)) {
+    return { snapshot };
+  }
+  return { snapshot, displayBytes: await pdf.save(displaySaveOptions()) };
 }
 
 /** Always serializes the session seed plus its complete change set, preventing repeated font/field accumulation. */
@@ -517,6 +593,7 @@ export async function writeTextPdfResult(
   const pdf = await loadWritable(seed);
   pdf.registerFontkit(fontkit);
   const form = pdf.getForm();
+  const fields = fieldIndex(form);
   const replaced = referencedObjects(
     pdf,
     form
@@ -531,7 +608,8 @@ export async function writeTextPdfResult(
                 (widget) => widget.dict.lookupMaybe(PDFName.of('AP'), PDFDict)?.values() ?? [],
               )
           : [],
-      ),
+      )
+      .concat(replacedChoiceAppearances(pdf, changes.choices ?? new Map<string, string>())),
   );
   const embedded = new Map<FontFamily, PDFFont>();
   const getFont = async (family: FontFamily): Promise<PDFFont> => {
@@ -546,7 +624,7 @@ export async function writeTextPdfResult(
     return font;
   };
   for (const name of changes.deleted) {
-    const field = form.getFieldMaybe(name);
+    const field = fields.maybe(name);
     if (!(field instanceof PDFTextField) || !ownedText(field) || !editableText(field)) {
       throw new Error('Only editable text boxes created by this plugin can be deleted.');
     }
@@ -564,6 +642,7 @@ export async function writeTextPdfResult(
         ),
       }));
       form.removeField(field);
+      fields.forget(name);
       for (const { annotations, refs } of entries) {
         if (annotations) {
           for (let i = annotations.size() - 1; i >= 0; i--) {
@@ -576,7 +655,7 @@ export async function writeTextPdfResult(
     }
   }
   for (const added of changes.added.values()) {
-    if (!added.name.startsWith(FIELD_PREFIX) || form.getFieldMaybe(added.name)) {
+    if (!added.name.startsWith(FIELD_PREFIX) || fields.has(added.name)) {
       throw new Error('Invalid or duplicate text box ID.');
     }
     const page = pdf.getPages()[added.page - 1];
@@ -588,6 +667,7 @@ export async function writeTextPdfResult(
       throw new Error('Invalid text box geometry.');
     }
     const field = form.createTextField(added.name);
+    fields.add(field);
     field.acroField.dict.set(PDFName.of('PFSKind'), PDFName.of('Text'));
     if (added.multiline) {
       field.enableMultiline();
@@ -625,7 +705,7 @@ export async function writeTextPdfResult(
     if (changes.deleted.has(name)) {
       continue;
     }
-    const field = form.getTextField(name);
+    const field = fields.text(name);
     if (!ownedText(field)) {
       throw new Error('Only added text boxes can be moved or resized.');
     }
@@ -665,7 +745,7 @@ export async function writeTextPdfResult(
     if (changes.deleted.has(name)) {
       continue;
     }
-    const field = form.getTextField(name);
+    const field = fields.text(name);
     const owned = ownedText(field);
     const originalDa = inheritedAppearance(pdf, field);
     const widgetDefaults = field.acroField
@@ -706,7 +786,9 @@ export async function writeTextPdfResult(
       const code = character.codePointAt(0)!;
       if (code !== 10 && code !== 13 && code !== 9 && !supported.has(code)) {
         throw new Error(
-          `The PDF font cannot render U+${code.toString(16).toUpperCase()}. Your text is kept here; replace the unsupported character before saving.`,
+          isPrivateUse(code)
+            ? `The text contains a special-font symbol (U+${code.toString(16).toUpperCase()}, often a bullet copied from Word or another PDF) that cannot be saved. Your text is kept here; replace that character with a normal one such as • or – before saving.`
+            : `The PDF font cannot render U+${code.toString(16).toUpperCase()}. Your text is kept here; replace the unsupported character before saving.`,
         );
       }
     }
@@ -760,7 +842,7 @@ export async function writeTextPdfResult(
     if (!Number.isFinite(size) || size < 0 || size > 200 || !validColor(color)) {
       throw new Error('Invalid text formatting.');
     }
-    const da = `${setFillingRgbColor(...color)}\n${setFontAndSize(font.name, size)}`;
+    const da = `${setFillingRgbColor(...color).toString()}\n${setFontAndSize(font.name, size).toString()}`;
     field.acroField.setDefaultAppearance(da);
     field.acroField.dict.set(PDFName.of('PFSFont'), PDFName.of(family));
     // Keep each authored widget's size/color overrides when only its value changes.
@@ -769,7 +851,7 @@ export async function writeTextPdfResult(
       const widgetSize = /([\d.]+)\s+Tf/.exec(original)?.[1];
       const next =
         !owned && (!format || format.preserveWidgetSizes)
-          ? `${setFillingRgbColor(...(format?.color ?? defaultColor(original)))}\n${setFontAndSize(font.name, widgetSize !== undefined ? Number(widgetSize) : size)}`
+          ? `${setFillingRgbColor(...(format?.color ?? defaultColor(original))).toString()}\n${setFontAndSize(font.name, widgetSize !== undefined ? Number(widgetSize) : size).toString()}`
           : da;
       widget.setDefaultAppearance(next);
       return next;
@@ -793,22 +875,59 @@ export async function writeTextPdfResult(
         .forEach((widget, index) => widget.setDefaultAppearance(widgetDas[index]!));
     }
   }
+  if (changes.choices?.size) {
+    await writeChoices(pdf, fields, changes.choices, () => getFont('sans'));
+  }
   writeInk(pdf, changes.strokes, changes.deletedStrokes, replaced);
+  if (changes.marks?.size || changes.deletedMarks?.size) {
+    writeMarks(pdf, changes.marks ?? new Map<string, PdfMark>(), changes.deletedMarks ?? new Set());
+  }
+  if (changes.shapes?.size || changes.deletedShapes?.size) {
+    writeShapes(
+      pdf,
+      changes.shapes ?? new Map<string, PdfShape>(),
+      changes.deletedShapes ?? new Set(),
+    );
+  }
+  if (changes.images?.size || changes.deletedImages?.size) {
+    await writeImages(
+      pdf,
+      changes.images ?? new Map<string, PdfImage>(),
+      changes.deletedImages ?? new Set(),
+    );
+  }
   await pdf.flush();
   // Embedded fonts may only resolve after flush; expand the captured refs then.
   pruneReplacedObjects(pdf, referencedObjects(pdf, [...replaced]));
   const bytes = await pdf.save(pdfSaveOptions(pdf));
   // Reopen and verify logical values, widget appearances, and page count before any vault write.
   const verified = await loadPdfDocument(bytes);
+  const saved = fieldIndex(verified.getForm());
   if (verified.getPageCount() !== pdf.getPageCount()) {
     throw new Error('PDF page verification failed.');
   }
   const savedStrokes = verifyInk(verified, changes.strokes, changes.deletedStrokes);
+  verifyChoices(saved, changes.choices ?? new Map<string, string>());
+  verifyMarks(
+    verified,
+    changes.marks ?? new Map<string, PdfMark>(),
+    changes.deletedMarks ?? new Set(),
+  );
+  verifyShapes(
+    verified,
+    changes.shapes ?? new Map<string, PdfShape>(),
+    changes.deletedShapes ?? new Set(),
+  );
+  verifyImages(
+    verified,
+    changes.images ?? new Map<string, PdfImage>(),
+    changes.deletedImages ?? new Set(),
+  );
   for (const [name, value] of changes.values) {
     if (changes.deleted.has(name)) {
       continue;
     }
-    const field = verified.getForm().getTextField(name);
+    const field = saved.text(name);
     if ((field.getText() ?? '') !== value) {
       throw new Error(`PDF value verification failed for ${name}.`);
     }
@@ -822,7 +941,7 @@ export async function writeTextPdfResult(
     if (changes.deleted.has(name)) {
       continue;
     }
-    const field = verified.getForm().getTextField(name);
+    const field = saved.text(name);
     const da = field.acroField.getDefaultAppearance() ?? '';
     if (
       field.acroField.dict.get(PDFName.of('PFSFont'))?.toString() !== '/' + format.fontFamily ||
@@ -848,14 +967,18 @@ export async function writeTextPdfResult(
   for (const [name, format] of changes.formats) {
     if (
       format.alignment !== undefined &&
-      verified.getForm().getTextField(name).getAlignment() !==
-        { left: 0, center: 1, right: 2 }[format.alignment]
+      saved.text(name).getAlignment() !==
+        {
+          left: TextAlignment.Left,
+          center: TextAlignment.Center,
+          right: TextAlignment.Right,
+        }[format.alignment]
     ) {
       throw new Error('PDF alignment verification failed.');
     }
   }
   for (const name of changes.deleted) {
-    if (verified.getForm().getFieldMaybe(name)) {
+    if (saved.maybe(name)) {
       throw new Error(`PDF deletion verification failed for ${name}.`);
     }
   }
@@ -863,7 +986,7 @@ export async function writeTextPdfResult(
     if (changes.deleted.has(name)) {
       continue;
     }
-    const field = verified.getForm().getTextField(name);
+    const field = saved.text(name);
     const widget = field.acroField.getWidgets()[0]!;
     const { x, y, width, height } = widget.getRectangle();
     if (
@@ -884,10 +1007,7 @@ export async function writeTextPdfResult(
     if (changes.deleted.has(name)) {
       continue;
     }
-    const layout = verified
-      .getForm()
-      .getTextField(name)
-      .acroField.dict.lookupMaybe(PDFName.of('PFSRuled'), PDFArray);
+    const layout = saved.text(name).acroField.dict.lookupMaybe(PDFName.of('PFSRuled'), PDFArray);
     if (
       expected
         ? !layout ||
@@ -920,9 +1040,8 @@ export async function writeTextPdf(
   return (await writeTextPdfResult(seed, changes, fontBytes)).bytes;
 }
 
-/** Display copy only: keep foreign annotations and editable widgets; own ink is painted live. */
-export async function renderTextPdf(seed: Uint8Array): Promise<Uint8Array> {
-  const pdf = await loadWritable(seed);
+function stripDisplayOverlays(pdf: PDFDocument): boolean {
+  let stripped = false;
   // Text widgets are painted by the stable editable layer. Preserve other
   // controls and foreign annotations in the background, including checkboxes.
   const textWidgets = new Set(
@@ -935,6 +1054,10 @@ export async function renderTextPdf(seed: Uint8Array): Promise<Uint8Array> {
           : [],
       ),
   );
+  // Editable choice controls are painted live by the editor layer as well.
+  for (const widget of editableChoiceWidgets(pdf)) {
+    textWidgets.add(widget);
+  }
   for (const page of pdf.getPages()) {
     const annotations = page.node.Annots();
     if (!annotations) {
@@ -944,6 +1067,7 @@ export async function renderTextPdf(seed: Uint8Array): Promise<Uint8Array> {
       const dict = annotations.lookup(i);
       if (dict instanceof PDFDict && textWidgets.has(dict)) {
         annotations.remove(i);
+        stripped = true;
         continue;
       }
       if (
@@ -954,10 +1078,29 @@ export async function renderTextPdf(seed: Uint8Array): Promise<Uint8Array> {
         readInkId(dict)?.startsWith('pdf-form-studio-ink-')
       ) {
         annotations.remove(i);
+        stripped = true;
       }
     }
   }
-  return pdf.save(pdfSaveOptions(pdf));
+  if (stripMarks(pdf)) {
+    stripped = true;
+  }
+  if (stripShapes(pdf)) {
+    stripped = true;
+  }
+  if (stripImages(pdf)) {
+    stripped = true;
+  }
+  return stripped;
+}
+
+/** Display copy only: keep foreign annotations and editable widgets; own ink is painted live. */
+export async function renderTextPdf(seed: Uint8Array): Promise<Uint8Array> {
+  const pdf = await loadWritable(seed);
+  if (!stripDisplayOverlays(pdf)) {
+    return seed.slice();
+  }
+  return pdf.save(displaySaveOptions());
 }
 function readInkId(dict: PDFDict): string | undefined {
   const value = dict.lookup(PDFName.of('NM'));

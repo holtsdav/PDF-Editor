@@ -6,7 +6,15 @@ import { JSDOM } from 'jsdom';
 import type { PdfSettingsTab as SettingsTab } from '../src/ui/plugin-settings.ts';
 import type { App, Plugin } from 'obsidian';
 import type { VaultSessions } from '../src/pdf/vault-sessions.ts';
-import { loadToolPreferences } from '../src/pdf/tool-preferences.ts';
+import { loadSavedPreferences, loadToolPreferences } from '../src/pdf/tool-preferences.ts';
+import {
+  LINE_WIDTH_RANGE,
+  TEXT_SIZE_RANGE,
+  parseSize,
+  sizeToSlider,
+  sliderToSize,
+} from '../src/ui/custom-sizes.ts';
+import { installObsidianDom } from './fixtures/obsidian-dom.ts';
 
 const built = await build({
   entryPoints: ['src/ui/plugin-settings.ts'],
@@ -60,6 +68,7 @@ const built = await build({
     class ValueComponent {
       setValue(value) { this.value = value; return this; }
       setLimits(min, max, step) { this.limits = [min, max, step]; return this; }
+      setDynamicTooltip() { return this; }
       onChange(fn) { this.change = fn; return this; }
     }
     export class Setting {
@@ -91,6 +100,7 @@ interface Row {
 }
 function fixture() {
   const dom = new JSDOM('<body></body>');
+  installObsidianDom(dom.window);
   const doc = dom.window.document;
   Object.assign(dom.window.HTMLElement.prototype, {
     createEl(this: HTMLElement, tag: string, options: { text?: string; cls?: string } = {}) {
@@ -165,13 +175,13 @@ test('rendered settings read current preferences and save through the shared sto
   const f = fixture();
   try {
     f.tab.update();
-    const offset = f.row('PDF toolbar top offset').slider!;
+    const offset = f.row('Toolbar top offset').slider!;
     const pages = f.row('Automatic detection page limit').slider!;
     assert.deepEqual(offset.limits, [0, 160, 1]);
     assert.equal(offset.value, 48);
     assert.deepEqual(pages.limits, [1, 300, 1]);
     assert.equal(pages.value, 30);
-    assert.equal(f.row('Floating PDF toolbar').toggle!.value, true);
+    assert.equal(f.row('Floating toolbar').toggle!.value, true);
     await offset.change(96);
     await pages.change(42);
     await f.row('Detect answer lines on PDF open').toggle!.change(true);
@@ -181,7 +191,7 @@ test('rendered settings read current preferences and save through the shared sto
     assert.equal(f.sessions.preferences.autoDetectLines, true);
     assert.equal(f.sessions.preferences.penWidth, 6);
     f.tab.update();
-    assert.equal(f.row('PDF toolbar top offset').slider!.value, 96);
+    assert.equal(f.row('Toolbar top offset').slider!.value, 96);
     await flush();
     assert.match(f.row('Backup folder').descEl.textContent!, /2.0 KiB used · 2 PDFs backed up/);
   } finally {
@@ -399,4 +409,33 @@ test('persisted colors require three finite numeric components and are copied', 
   const loaded = loadToolPreferences({ textColor: color });
   color[0] = 1;
   assert.deepEqual(loaded.textColor, [0, 0.5, 1]);
+});
+
+test('PDFs keep the native viewer by default and the editor default persists when switched on', () => {
+  assert.equal(loadToolPreferences(null).openInEditor, false);
+  assert.equal(loadToolPreferences({ openInEditor: true }).openInEditor, true);
+  assert.equal(loadToolPreferences({ openInEditor: 'yes' }).openInEditor, false);
+  // New installs start in the native viewer; earlier installs keep the editor.
+  assert.equal(loadSavedPreferences(null).openInEditor, false);
+  assert.equal(loadSavedPreferences({ backups: {} }).openInEditor, true);
+  assert.equal(loadSavedPreferences({ preferences: { fontSize: 16 } }).openInEditor, true);
+  assert.equal(loadSavedPreferences({ preferences: { openInEditor: false } }).openInEditor, false);
+  // Custom sizes persist within the ranges the custom size fields accept.
+  const sized = loadToolPreferences({ fontSize: 150, penWidth: 0.5, markerWidth: 60 });
+  assert.deepEqual([sized.fontSize, sized.penWidth, sized.markerWidth], [150, 0.5, 14]);
+  assert.deepEqual(
+    ['7,5', '.5', '0.25', '12pt', '201'].map((value) => parseSize(value, TEXT_SIZE_RANGE)),
+    [7.5, undefined, undefined, undefined, undefined],
+  );
+  // Logarithmic slider mapping preserves range endpoints and small-value precision.
+  for (const [range, samples] of [
+    [TEXT_SIZE_RANGE, [1, 14, 48, 200]],
+    [LINE_WIDTH_RANGE, [0.5, 2, 14, 50]],
+  ] as const) {
+    assert.equal(sliderToSize(0, range), range.min);
+    assert.equal(sliderToSize(1000, range), range.max);
+    for (const sample of samples) {
+      assert.equal(sliderToSize(sizeToSlider(sample, range), range), sample);
+    }
+  }
 });

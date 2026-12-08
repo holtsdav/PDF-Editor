@@ -1,9 +1,9 @@
 {
   "id": "pdf-editor",
   "name": "PDF Editor",
-  "version": "0.8.3",
+  "version": "0.9.0",
   "minAppVersion": "1.13.7",
-  "description": "Edit PDF text fields and add text and ink, with automatic saving and recovery copies. Desktop beta.",
+  "description": "Fill forms, add text, ink, highlights, notes, shapes and pictures to PDFs, with automatic saving and recovery copies. Desktop beta.",
   "author": "holtsdav",
   "authorUrl": "https://github.com/holtsdav",
   "isDesktopOnly": true

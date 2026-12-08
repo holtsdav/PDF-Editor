@@ -130,6 +130,7 @@ async function fixture(
   manager.info = info;
   const app = {
     vault: {
+      configDir: '.obsidian',
       adapter: new host.FileSystemAdapter(vault),
       getAbstractFileByPath: (path: string) => (path === file.path ? file : null),
       readBinary: async () => {

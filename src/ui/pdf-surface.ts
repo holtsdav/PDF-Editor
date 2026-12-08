@@ -7,10 +7,11 @@ import type {
   RenderTask,
   TextLayer,
 } from 'pdfjs-dist';
-import type { NativePage, NativePdf, EditorSurface } from '../compat/native-pdf';
+import type { NativePage, NativePdf, EditorSurface, PageViewport } from '../compat/native-pdf';
 import type { TextSession } from '../pdf/text-session';
 import type { VaultSessions } from '../pdf/vault-sessions';
 import { TextEditor } from './text-editor';
+import type { EditorAction } from './text-editor';
 import { measureTextWords } from './text-geometry';
 import type { TextWord } from '../pdf/marker-text';
 import { renamedPdfPath } from '../pdf/file-name';
@@ -25,7 +26,11 @@ import type { TextField } from '../pdf/text-engine';
 
 interface PageEntry {
   native: NativePage;
-  page: PDFPageProxy;
+  page?: PDFPageProxy;
+  pagePromise?: Promise<PDFPageProxy>;
+  hasRealViewport?: boolean;
+  viewBox?: Rect;
+  baseRotation?: number;
   canvas: HTMLCanvasElement;
   text: HTMLElement;
   links: HTMLElement;
@@ -49,8 +54,76 @@ type Library = typeof import('pdfjs-dist');
 const FLOAT_EXIT_MS = 110;
 const FLOAT_SCROLL_BUFFER = 6;
 
+function normalizeRotation(angle: number): number {
+  return ((angle % 360) + 360) % 360;
+}
+
+function createPageViewport(viewBox: Rect, scale: number, rotation: number): PageViewport {
+  const [x0, y0, x1, y1] = viewBox;
+  const norm = normalizeRotation(rotation);
+  const w = x1 - x0;
+  const h = y1 - y0;
+  const swapped = norm === 90 || norm === 270;
+  const width = (swapped ? h : w) * scale;
+  const height = (swapped ? w : h) * scale;
+  const toViewport = (px: number, py: number): [number, number] => {
+    if (norm === 90) {
+      return [(py - y0) * scale, (px - x0) * scale];
+    }
+    if (norm === 180) {
+      return [(x1 - px) * scale, (py - y0) * scale];
+    }
+    if (norm === 270) {
+      return [(y1 - py) * scale, (x1 - px) * scale];
+    }
+    return [(px - x0) * scale, (y1 - py) * scale];
+  };
+  return {
+    scale,
+    rotation: norm,
+    width,
+    height,
+    convertToPdfPoint(x: number, y: number): number[] {
+      if (norm === 90) {
+        return [x0 + y / scale, y0 + x / scale];
+      }
+      if (norm === 180) {
+        return [x1 - x / scale, y0 + y / scale];
+      }
+      if (norm === 270) {
+        return [x1 - y / scale, y1 - x / scale];
+      }
+      return [x0 + x / scale, y1 - y / scale];
+    },
+    convertToViewportRectangle(rect: number[]): number[] {
+      const [ax, ay] = toViewport(rect[0]!, rect[1]!);
+      const [bx, by] = toViewport(rect[2]!, rect[3]!);
+      return [ax, ay, bx, by];
+    },
+  };
+}
+
+function entryRotation(entry: PageEntry, extra: number): number {
+  const base = entry.page ? entry.page.rotate : (entry.baseRotation ?? 0);
+  return normalizeRotation(base + extra);
+}
+
+function entryViewport(entry: PageEntry, scale: number, rotation: number): PageViewport {
+  if (entry.page) {
+    return entry.page.getViewport({ scale, rotation });
+  }
+  return createPageViewport(entry.viewBox ?? [0, 0, 612, 792], scale, rotation);
+}
+
 /** Owns the visible page lifecycle. Native reloads never replace this surface. */
+/** Stack width that allows anchored zooming beyond page edges, or undefined to centre pages. */
+export function zoomPanWidth(contentWidth: number, viewWidth: number): number | undefined {
+  return contentWidth > viewWidth ? contentWidth + 2 * viewWidth : undefined;
+}
+
 export class PdfSurface extends Component {
+  /** The embed's inline height before the editor sized it. */
+  private nativeEmbedHeight?: string;
   private native: NativePdf;
   private sessions: VaultSessions;
   private app: App;
@@ -104,7 +177,13 @@ export class PdfSurface extends Component {
   private floatingFrame?: number;
   private toolbarSpacer: HTMLElement;
   private floatingHost?: HTMLElement;
+  /** The last pointer press was inside this viewer (keyboard page navigation target). */
+  private pointerInside = false;
   private floatingExitTimer?: number;
+  /** PDF.js endOfContent sentinels per rendered text layer: keeps drag-selection from jumping in whitespace. */
+  private textLayerEnds = new Map<HTMLElement, HTMLElement>();
+  private selectingPointerDown = false;
+  private prevSelectionRange?: Range;
 
   constructor(
     app: App,
@@ -123,7 +202,7 @@ export class PdfSurface extends Component {
       void releaseSession();
     });
     const doc = native.element.ownerDocument;
-    this.root = doc.createElement('div');
+    this.root = doc.win.createDiv();
     this.root.className = 'pfs-surface';
     const applyToolbarOffset = () => {
       this.root.style.setProperty(
@@ -136,10 +215,7 @@ export class PdfSurface extends Component {
     applyToolbarOffset();
     this.register(sessions.subscribePreferences(applyToolbarOffset));
     if (native.embedHeight && native.embedHeight > 0) {
-      native.element.style.setProperty(
-        '--pfs-embed-height',
-        `${Math.max(240, native.embedHeight)}px`,
-      );
+      this.setEmbedHeight(`${Math.max(240, native.embedHeight)}px`);
     }
     labelOverlay(this.root, `Edit ${native.file.name}`);
     this.navigation = this.root.createDiv({ cls: 'pfs-navigation' });
@@ -229,7 +305,7 @@ export class PdfSurface extends Component {
     this.toolbarSpacer = this.root.createDiv({ cls: 'pfs-toolbar-spacer' });
     this.toolbarSpacer.hidden = true;
     this.lineButton = this.button(
-      doc.createElement('div'),
+      doc.win.createDiv(),
       'Detect answer lines in PDF',
       'scan-line',
       () => {
@@ -299,8 +375,25 @@ export class PdfSurface extends Component {
     native.element.classList.add('pfs-integrated');
     this.registerDomEvent(this.scroller, 'scroll', () => this.requestVisible(), { passive: true });
     this.registerDomEvent(doc, 'selectionchange', () => {
+      this.syncTextLayerSelection();
       if (this.retainedSelection || this.selectedTextRange()) {
         this.requestVisible();
+      }
+    });
+    this.registerDomEvent(doc, 'pointerdown', () => {
+      this.selectingPointerDown = true;
+    });
+    this.registerDomEvent(doc, 'pointerup', () => {
+      this.selectingPointerDown = false;
+      this.resetAllTextSelections();
+    });
+    this.registerDomEvent(doc.defaultView!, 'blur', () => {
+      this.selectingPointerDown = false;
+      this.resetAllTextSelections();
+    });
+    this.registerDomEvent(doc, 'keyup', () => {
+      if (!this.selectingPointerDown) {
+        this.resetAllTextSelections();
       }
     });
     this.registerDomEvent(
@@ -334,6 +427,21 @@ export class PdfSurface extends Component {
       },
       true,
     );
+    // Left/Right turn whole pages. Bubble phase: object nudging and typing handle the key first.
+    this.registerDomEvent(
+      doc,
+      'pointerdown',
+      (event) => {
+        const target = event.target;
+        this.pointerInside =
+          target instanceof doc.defaultView!.Node &&
+          (this.root.contains(target) || !!this.floatingHost?.contains(target));
+      },
+      true,
+    );
+    this.registerDomEvent(doc, 'keydown', (event) => {
+      this.pageKey(event);
+    });
     const resize = new doc.defaultView!.ResizeObserver(() => {
       this.layout();
       this.queueFloatingToolbar();
@@ -344,6 +452,19 @@ export class PdfSurface extends Component {
     this.queueFloatingToolbar();
     void this.open().catch((error) => this.fail(error));
   }
+  /** Whether this surface sits inside the given element (the active leaf). */
+  isWithin(element: Element): boolean {
+    return element.contains(this.root);
+  }
+
+  hasFocus(): boolean {
+    return this.root.contains(this.root.ownerDocument.activeElement);
+  }
+
+  runAction(action: EditorAction, checking: boolean): boolean {
+    return this.editor?.runAction(action, checking) ?? false;
+  }
+
   get file(): TFile {
     return this.native.file;
   }
@@ -435,7 +556,10 @@ export class PdfSurface extends Component {
     }
   }
   private async open(): Promise<void> {
-    const [session, raw] = await Promise.all([this.sessions.get(this.file), loadPdfJs()]);
+    const [session, raw] = await Promise.all([
+      this.sessions.get(this.file),
+      loadPdfJs() as Promise<unknown>,
+    ]);
     if (this.closed) {
       return;
     }
@@ -470,7 +594,7 @@ export class PdfSurface extends Component {
     if (this.autoDetectOnOpen && this.sessions.preferences.autoDetectLines) {
       const limit = this.sessions.preferences.autoDetectPageLimit;
       if (this.entries.length > limit) {
-        this.message.textContent = `Automatic answer-line detection skipped: ${this.entries.length} pages exceeds the ${limit}-page limit. Use the scan button beside Add text box to scan up to ${MAX_AUTO_DETECT_PAGES} pages at a time.`;
+        this.message.textContent = `Automatic answer-line detection skipped: ${this.entries.length} pages exceeds the ${limit}-page limit. Use the scan button beside the Text box tool to scan up to ${MAX_AUTO_DETECT_PAGES} pages at a time.`;
       } else {
         await this.detectLines();
       }
@@ -500,14 +624,34 @@ export class PdfSurface extends Component {
         return;
       }
       const entries: PageEntry[] = [];
-      const fragment = this.root.ownerDocument.createDocumentFragment();
-      // Only page metadata is loaded here. Canvas/text rendering is limited to the viewport.
-      for (let number = 1; number <= pdf.numPages; number++) {
-        const page = await pdf.getPage(number);
+      const fragment = this.root.ownerDocument.win.createFragment();
+      const snapshotPages = this.session!.snapshot.pages;
+      const snapshotRotations = this.session!.snapshot.pageRotations;
+      const canDefer = snapshotPages.length === pdf.numPages;
+      const eagerPages = new Map<number, PDFPageProxy>();
+      if (canDefer) {
+        const initial = Math.max(
+          1,
+          Math.min(pdf.numPages, this.native.initialPage ?? this.currentPage),
+        );
+        const eagerNumbers = initial === 1 ? [1] : [1, initial];
+        const loaded = await Promise.all(
+          eagerNumbers.map(async (number) => [number, await pdf.getPage(number)] as const),
+        );
         if (this.closed || generation !== this.generation) {
           return;
         }
-        const div = this.root.ownerDocument.createElement('div');
+        for (const [number, page] of loaded) {
+          eagerPages.set(number, page);
+        }
+      }
+      const createShell = (
+        number: number,
+        page: PDFPageProxy | undefined,
+        viewBox?: Rect,
+        baseRotation?: number,
+      ): PageEntry => {
+        const div = this.root.ownerDocument.win.createDiv();
         div.className = 'pfs-page';
         labelOverlay(div, `Page ${number}`);
         const canvas = div.createEl('canvas', {
@@ -515,11 +659,22 @@ export class PdfSurface extends Component {
           attr: { 'aria-hidden': 'true' },
         });
         const text = div.createDiv({ cls: 'textLayer pfs-text-layer' });
+        text.addEventListener('mousedown', (event) => {
+          if (!event.defaultPrevented && this.textLayerEnds.has(text)) {
+            text.classList.add('selecting');
+          }
+        });
         const links = div.createDiv({ cls: 'pfs-links' });
-        const viewport = page.getViewport({ scale: 1 });
+        const rotation = page ? page.rotate : normalizeRotation(baseRotation ?? 0);
+        const viewport = page
+          ? page.getViewport({ scale: 1 })
+          : createPageViewport(viewBox ?? [0, 0, 612, 792], 1, rotation);
         const entry: PageEntry = {
           native: { div, viewport, number },
           page,
+          hasRealViewport: !!page,
+          viewBox,
+          baseRotation: rotation,
           canvas,
           text,
           links,
@@ -532,15 +687,37 @@ export class PdfSurface extends Component {
           this.closed || entry.released || entry.textReady !== entry.version
             ? []
             : (entry.textWords ??= measureTextWords(entry.text, entry.native));
-        entries.push(entry);
-        fragment.append(div);
-        if (number % 16 === 0 && number < pdf.numPages) {
-          this.message.textContent = `Preparing PDF pages ${number} of ${pdf.numPages}…`;
-          await new Promise<void>((resolve) =>
-            this.root.ownerDocument.defaultView!.setTimeout(resolve, 0),
+        return entry;
+      };
+      if (canDefer) {
+        // Populate all page shells immediately from snapshot metadata; individual PDF.js
+        // pages load lazily on first paint, search, or line scan.
+        for (let number = 1; number <= pdf.numPages; number++) {
+          const entry = createShell(
+            number,
+            eagerPages.get(number),
+            snapshotPages[number - 1],
+            snapshotRotations?.[number - 1],
+          );
+          entries.push(entry);
+          fragment.append(entry.native.div);
+        }
+      } else {
+        for (let start = 1; start <= pdf.numPages; start += 16) {
+          const end = Math.min(pdf.numPages, start + 15);
+          const batch = await Promise.all(
+            Array.from({ length: end - start + 1 }, (_, offset) => pdf.getPage(start + offset)),
           );
           if (this.closed || generation !== this.generation) {
             return;
+          }
+          batch.forEach((page, offset) => {
+            const entry = createShell(start + offset, page);
+            entries.push(entry);
+            fragment.append(entry.native.div);
+          });
+          if (end < pdf.numPages) {
+            this.message.textContent = `Preparing PDF pages ${end} of ${pdf.numPages}…`;
           }
         }
       }
@@ -580,28 +757,26 @@ export class PdfSurface extends Component {
       : 0;
     const width = Math.max(120, this.scroller.clientWidth - 32);
     if (this.native.element.matches('.pdf-embed') && !this.native.embedHeight) {
-      const first = this.entries[0]!.page;
-      const page = first.getViewport({ scale: 1, rotation: (first.rotate + this.rotation) % 360 });
+      const first = this.entries[0]!;
+      const page = entryViewport(first, 1, entryRotation(first, this.rotation));
       // Let the note scroll past a complete page. Zooming inside the preview
       // must not keep growing the note, and explicit #height remains respected.
       const pageHeight = page.height * Math.min(2, width / page.width);
       const chrome = this.root.offsetHeight - this.scroller.offsetHeight;
       const height = `${Math.ceil(pageHeight + 32 + chrome + 2)}px`;
-      if (this.native.element.style.getPropertyValue('--pfs-embed-height') !== height) {
-        this.native.element.style.setProperty('--pfs-embed-height', height);
-      }
+      this.setEmbedHeight(height);
     }
     let changed = false;
     for (const entry of this.entries) {
-      const base = entry.page.getViewport({
-        scale: 1,
-        rotation: (entry.page.rotate + this.rotation) % 360,
-      });
+      const rotation = entryRotation(entry, this.rotation);
+      const base = entryViewport(entry, 1, rotation);
       const scale = this.scale === 'width' ? Math.min(2, width / base.width) : this.scale;
-      const viewport = entry.page.getViewport({ scale, rotation: base.rotation });
+      const viewport = entryViewport(entry, scale, base.rotation);
       if (
         entry.version &&
+        (!entry.page || entry.hasRealViewport) &&
         entry.native.viewport.width === viewport.width &&
+        entry.native.viewport.height === viewport.height &&
         entry.native.viewport.rotation === viewport.rotation
       ) {
         continue;
@@ -613,6 +788,7 @@ export class PdfSurface extends Component {
       entry.rendering?.cancel();
       entry.textTask?.cancel();
       entry.native.viewport = viewport;
+      entry.hasRealViewport = !!entry.page;
       Object.assign(entry.native.div.style, {
         width: `${viewport.width}px`,
         height: `${viewport.height}px`,
@@ -624,13 +800,24 @@ export class PdfSurface extends Component {
     if (this.scale === 'width') {
       this.panSpace = false;
     }
+    // Sideways room for anchored zooming only while pages are wider than the view;
+    // narrower pages stay centred instead of drifting into one side of the margin.
+    const panWidth = this.panSpace
+      ? zoomPanWidth(
+          Math.max(...this.entries.map((entry) => entry.native.viewport.width + 32)),
+          this.scroller.clientWidth,
+        )
+      : undefined;
+    if (panWidth) {
+      this.stack.style.minWidth = `${panWidth}px`;
+    } else {
+      this.stack.style.removeProperty('min-width');
+    }
     if (this.panSpace) {
-      // Room around the canvas lets a smaller-than-viewport page retain the pointer anchor.
-      this.stack.style.minWidth = `${Math.max(this.scroller.clientWidth, ...this.entries.map((entry) => entry.native.viewport.width + 32)) + 2 * this.scroller.clientWidth}px`;
+      // Room above and below lets a page shorter than the view keep the pointer anchor.
       this.stack.style.paddingTop =
         this.stack.style.paddingBottom = `${16 + this.scroller.clientHeight}px`;
     } else {
-      this.stack.style.removeProperty('min-width');
       this.stack.style.removeProperty('padding-top');
       this.stack.style.removeProperty('padding-bottom');
     }
@@ -766,7 +953,7 @@ export class PdfSurface extends Component {
     }
     const entering = !this.floatingHost;
     if (!this.floatingHost) {
-      this.floatingHost = this.root.ownerDocument.createElement('div');
+      this.floatingHost = this.root.ownerDocument.win.createDiv();
       this.floatingHost.className = 'pfs-floating-toolbar';
       this.floatingHost.append(this.navigation, this.tools, this.searchRow);
       this.root.ownerDocument.body.append(this.floatingHost);
@@ -782,17 +969,20 @@ export class PdfSurface extends Component {
     }
     this.floatingHost.classList.add('is-visible');
   }
+  /** Zoom buttons: zoom about the centre of the view, so what is in the middle stays there. */
   private zoom(delta: number): void {
-    this.scale = Math.max(
-      0.35,
-      Math.min(
-        3,
-        (typeof this.scale === 'number'
-          ? this.scale
-          : (this.entries[this.currentPage - 1]?.native.viewport.scale ?? 1)) + delta,
-      ),
-    );
-    this.layout();
+    const current =
+      typeof this.scale === 'number'
+        ? this.scale
+        : (this.entries[this.currentPage - 1]?.native.viewport.scale ?? 1);
+    const next = Math.max(0.35, Math.min(3, current + delta));
+    const box = this.scroller.getBoundingClientRect();
+    if (!box.width || !box.height || !current) {
+      this.scale = next;
+      this.layout();
+      return;
+    }
+    this.zoomAt(next / current, box.left + box.width / 2, box.top + box.height / 2);
   }
   /** Zoom within the existing bounds and keep the pointer's PDF point fixed using scrollable margins. */
   private zoomAt(factor: number, x: number, y: number): void {
@@ -964,6 +1154,110 @@ export class PdfSurface extends Component {
     }
     return undefined;
   }
+  /** Reset one text layer's endOfContent sentinel to its resting position at the end of the layer. */
+  private resetTextSelection(textLayer: HTMLElement, end: HTMLElement): void {
+    if (end.parentNode !== textLayer || textLayer.lastChild !== end) {
+      textLayer.append(end);
+    }
+    end.style.removeProperty('width');
+    end.style.removeProperty('height');
+    textLayer.classList.remove('selecting');
+  }
+  /** Reset all rendered text layers' endOfContent sentinels when a drag selection ends. */
+  private resetAllTextSelections(): void {
+    if (!this.textLayerEnds) {
+      return;
+    }
+    for (const [textLayer, end] of this.textLayerEnds) {
+      this.resetTextSelection(textLayer, end);
+    }
+    this.prevSelectionRange = undefined;
+  }
+  /**
+   * Mirror PDF.js TextLayerBuilder's Chromium selection stabilizer: keep `.endOfContent`
+   * adjacent to the moving selection boundary so dragging over empty space between
+   * absolutely positioned text spans does not snap the selection to the end of the page.
+   */
+  private syncTextLayerSelection(): void {
+    if (!this.textLayerEnds?.size) {
+      return;
+    }
+    const doc = this.root.ownerDocument;
+    const win = doc.defaultView;
+    const selection = doc.getSelection();
+    if (!win || !selection || selection.rangeCount === 0) {
+      this.resetAllTextSelections();
+      return;
+    }
+    const activeLayers = new Set<HTMLElement>();
+    for (let i = 0; i < selection.rangeCount; i++) {
+      const range = selection.getRangeAt(i);
+      for (const textLayer of this.textLayerEnds.keys()) {
+        if (!activeLayers.has(textLayer) && range.intersectsNode(textLayer)) {
+          activeLayers.add(textLayer);
+        }
+      }
+    }
+    for (const [textLayer, end] of this.textLayerEnds) {
+      if (activeLayers.has(textLayer)) {
+        textLayer.classList.add('selecting');
+      } else {
+        this.resetTextSelection(textLayer, end);
+      }
+    }
+    if (!activeLayers.size) {
+      this.prevSelectionRange = undefined;
+      return;
+    }
+    const range = selection.getRangeAt(0);
+    let modifyStart = false;
+    if (this.prevSelectionRange && win.Range) {
+      try {
+        modifyStart =
+          range.compareBoundaryPoints(win.Range.END_TO_END, this.prevSelectionRange) === 0 ||
+          range.compareBoundaryPoints(win.Range.START_TO_END, this.prevSelectionRange) === 0;
+      } catch {
+        modifyStart = false;
+      }
+    }
+    let anchor: Node | null = modifyStart ? range.startContainer : range.endContainer;
+    if (anchor?.nodeType === 3) {
+      anchor = anchor.parentNode;
+    }
+    const parentTextLayer =
+      anchor instanceof win.Element
+        ? anchor.closest<HTMLElement>('.pfs-text-layer')
+        : anchor?.parentElement?.closest<HTMLElement>('.pfs-text-layer');
+    const endDiv = parentTextLayer ? this.textLayerEnds.get(parentTextLayer) : undefined;
+    if (!parentTextLayer || !endDiv) {
+      this.prevSelectionRange = range.cloneRange();
+      return;
+    }
+    if (!modifyStart && range.endOffset === 0) {
+      let node: Node | null = anchor;
+      do {
+        while (node && node !== parentTextLayer && !node.previousSibling) {
+          node = node.parentNode;
+        }
+        node = node && node !== parentTextLayer ? node.previousSibling : null;
+      } while (node && !node.childNodes.length);
+      if (node && parentTextLayer.contains(node)) {
+        anchor = node;
+      }
+    }
+    if (
+      anchor &&
+      anchor !== parentTextLayer &&
+      anchor !== endDiv &&
+      anchor.parentElement &&
+      parentTextLayer.contains(anchor.parentElement)
+    ) {
+      endDiv.style.width = parentTextLayer.style.width || `${parentTextLayer.clientWidth}px`;
+      endDiv.style.height = parentTextLayer.style.height || `${parentTextLayer.clientHeight}px`;
+      anchor.parentElement.insertBefore(endDiv, modifyStart ? anchor : anchor.nextSibling);
+    }
+    this.prevSelectionRange = range.cloneRange();
+  }
   /** Locate only page shells intersecting the viewport and its fixed prefetch margin. */
   private viewportEntries(): PageEntry[] {
     if (!this.scroller.clientWidth || !this.scroller.clientHeight) {
@@ -1052,10 +1346,56 @@ export class PdfSurface extends Component {
     entry.textTask = undefined;
     entry.canvas.width = entry.canvas.height = 0;
     entry.painted = -1;
+    this.textLayerEnds?.delete(entry.text);
+    entry.text.classList.remove('selecting');
     entry.text.replaceChildren();
     entry.links.replaceChildren();
     this.paintedEntries.delete(entry);
-    entry.page.cleanup();
+    entry.page?.cleanup();
+  }
+  /** Load the PDF.js page proxy on demand and reconcile layout if its real viewport differs. */
+  private async ensurePage(entry: PageEntry): Promise<PDFPageProxy | undefined> {
+    if (entry.page) {
+      return entry.page;
+    }
+    const pdf = this.pdf;
+    const generation = this.generation;
+    if (!pdf || this.closed) {
+      return undefined;
+    }
+    const pending = (entry.pagePromise ??= pdf.getPage(entry.native.number));
+    let page: PDFPageProxy;
+    try {
+      page = await pending;
+    } finally {
+      if (entry.pagePromise === pending) {
+        entry.pagePromise = undefined;
+      }
+    }
+    if (this.closed || this.pdf !== pdf || this.generation !== generation) {
+      return undefined;
+    }
+    entry.page = page;
+    const real = page.getViewport({
+      scale: entry.native.viewport.scale,
+      rotation: entryRotation(entry, this.rotation),
+    });
+    const estOrigin = entry.native.viewport.convertToPdfPoint(0, 0);
+    const realOrigin = real.convertToPdfPoint(0, 0);
+    if (
+      Math.abs(real.width - entry.native.viewport.width) > 0.5 ||
+      Math.abs(real.height - entry.native.viewport.height) > 0.5 ||
+      real.rotation !== entry.native.viewport.rotation ||
+      Math.abs((realOrigin[0] ?? 0) - (estOrigin[0] ?? 0)) > 0.5 ||
+      Math.abs((realOrigin[1] ?? 0) - (estOrigin[1] ?? 0)) > 0.5
+    ) {
+      entry.hasRealViewport = false;
+      this.layout();
+    } else {
+      entry.native.viewport = real;
+      entry.hasRealViewport = true;
+    }
+    return page;
   }
   /** Apply the same fixed prefetch margin when admitting work and checking asynchronous render results. */
   private nearViewport(entry: PageEntry): boolean {
@@ -1070,8 +1410,21 @@ export class PdfSurface extends Component {
   }
   /** Swap a completed raster once, then render cancellable text and links without a second full-size bitmap copy. */
   private async paint(entry: PageEntry, version: number): Promise<void> {
+    let page = entry.page;
+    if (!page) {
+      page = await this.ensurePage(entry);
+      if (
+        !page ||
+        this.closed ||
+        version !== entry.version ||
+        !entry.native.div.isConnected ||
+        !this.nearViewport(entry)
+      ) {
+        return;
+      }
+    }
     const doc = this.root.ownerDocument;
-    const viewport = entry.page.getViewport({
+    const viewport = page.getViewport({
       scale: entry.native.viewport.scale,
       rotation: entry.native.viewport.rotation,
     });
@@ -1081,7 +1434,7 @@ export class PdfSurface extends Component {
       2,
       Math.sqrt(10_000_000 / (viewport.width * viewport.height)),
     );
-    const canvas = doc.createElement('canvas');
+    const canvas = doc.win.createEl('canvas');
     canvas.className = 'pfs-page-canvas';
     canvas.setAttribute('aria-hidden', 'true');
     canvas.width = Math.ceil(viewport.width * ratio);
@@ -1089,7 +1442,7 @@ export class PdfSurface extends Component {
     let committed = false;
     this.activeRender = entry;
     try {
-      const task = (entry.rendering = entry.page.render({
+      const task = (entry.rendering = page.render({
         canvasContext: canvas.getContext('2d')!,
         viewport,
         annotationMode: 1,
@@ -1118,11 +1471,13 @@ export class PdfSurface extends Component {
       this.paintedEntries.add(entry);
       entry.textReady = undefined;
       entry.textWords = undefined;
+      this.textLayerEnds?.delete(entry.text);
+      entry.text.classList.remove('selecting');
       entry.text.replaceChildren();
       entry.textTask = new this.library!.TextLayer({
         container: entry.text,
         viewport,
-        textContentSource: entry.page.streamTextContent(),
+        textContentSource: page.streamTextContent(),
       });
       await entry.textTask.render();
       if (
@@ -1132,10 +1487,13 @@ export class PdfSurface extends Component {
       ) {
         return;
       }
+      const endOfContent = doc.win.createDiv({ cls: 'endOfContent' });
+      entry.text.append(endOfContent);
+      (this.textLayerEnds ??= new Map()).set(entry.text, endOfContent);
       entry.textReady = version;
       this.highlight(entry);
       entry.links.replaceChildren();
-      const annotations = await entry.page.getAnnotations();
+      const annotations = await page.getAnnotations();
       if (
         this.closed ||
         version !== entry.version ||
@@ -1189,7 +1547,7 @@ export class PdfSurface extends Component {
         this.activeRender = undefined;
       }
       if (!this.closed && !this.nearViewport(entry)) {
-        entry.page.cleanup();
+        page.cleanup();
       }
     }
   }
@@ -1332,12 +1690,16 @@ export class PdfSurface extends Component {
     return !this.closed && this.lineScan === scan && scan.generation === this.generation;
   }
   private async detectPageLines(entry: PageEntry, scan: LineScan): Promise<Rect[]> {
+    const page = entry.page ?? (await this.ensurePage(entry));
+    if (!page || !this.scanCurrent(scan)) {
+      return [];
+    }
     // Only one bounded raster exists at a time, including for offscreen pages.
     // Canonical geometry keeps suggestions independent of zoom and quarter turns.
-    const base = entry.page.getViewport({ scale: 1, rotation: 0 });
+    const base = page.getViewport({ scale: 1, rotation: 0 });
     const scale = Math.min(1.5, Math.sqrt(1_900_000 / (base.width * base.height)));
-    const viewport = entry.page.getViewport({ scale, rotation: 0 });
-    const canvas = this.root.ownerDocument.createElement('canvas');
+    const viewport = page.getViewport({ scale, rotation: 0 });
+    const canvas = this.root.ownerDocument.win.createEl('canvas');
     canvas.width = Math.ceil(viewport.width);
     canvas.height = Math.ceil(viewport.height);
     try {
@@ -1345,7 +1707,7 @@ export class PdfSurface extends Component {
       if (!context) {
         throw new Error('Cannot render the PDF for answer-line detection.');
       }
-      const task = (scan.task = entry.page.render({
+      const task = (scan.task = page.render({
         canvasContext: context,
         viewport,
         annotationMode: 0,
@@ -1359,9 +1721,9 @@ export class PdfSurface extends Component {
         base.width,
         base.height,
       );
-      if (this.library && entry.page.getOperatorList) {
+      if (this.library && page.getOperatorList) {
         try {
-          const operators = await entry.page.getOperatorList({ annotationMode: 0 });
+          const operators = await page.getOperatorList({ annotationMode: 0 });
           if (!this.scanCurrent(scan)) {
             return [];
           }
@@ -1458,7 +1820,10 @@ export class PdfSurface extends Component {
     }
   }
   private async destination(value: string | unknown[]): Promise<void> {
-    const dest = typeof value === 'string' ? await this.pdf!.getDestination(value) : value;
+    const dest: unknown[] | null =
+      typeof value === 'string'
+        ? ((await this.pdf!.getDestination(value)) as unknown[] | null)
+        : value;
     if (!dest?.length) {
       return;
     }
@@ -1469,6 +1834,51 @@ export class PdfSurface extends Component {
         : await this.pdf!.getPageIndex(ref as { num: number; gen: number });
     this.go(number + 1);
   }
+  /**
+   * Left/Right arrow keys move one whole page. Keys used for typing, for menus and sliders,
+   * or already handled (moving a selected box or drawing) are left alone, as are modified
+   * keys such as Alt+Left (back). An embedded PDF reacts only after a click inside it.
+   */
+  pageKey(event: KeyboardEvent): boolean {
+    if (
+      event.defaultPrevented ||
+      event.altKey ||
+      event.ctrlKey ||
+      event.metaKey ||
+      event.shiftKey ||
+      (event.key !== 'ArrowLeft' && event.key !== 'ArrowRight') ||
+      !this.entries.length
+    ) {
+      return false;
+    }
+    const doc = this.root.ownerDocument;
+    const target = event.target;
+    const element = target instanceof doc.defaultView!.Element ? target : undefined;
+    const inside =
+      !!element && (this.root.contains(element) || !!this.floatingHost?.contains(element));
+    const unfocused = target === doc.body || target === doc.documentElement;
+    const embedded = !!this.native.element.closest('.pdf-embed');
+    const activeLeaf = !embedded && !!this.root.closest('.workspace-leaf.mod-active');
+    if (!inside && !(unfocused && (this.pointerInside || activeLeaf))) {
+      return false;
+    }
+    if (
+      element?.closest(
+        'input, textarea, select, [contenteditable="true"], [contenteditable=""], [role="slider"], [role="menu"], [role="dialog"]',
+      )
+    ) {
+      return false;
+    }
+    event.preventDefault();
+    this.go(this.currentPage + (event.key === 'ArrowRight' ? 1 : -1));
+    return true;
+  }
+
+  /** Scroll to a page (used by the highlights sidebar). */
+  goToPage(number: number): void {
+    this.go(number);
+  }
+
   private go(number: number): void {
     const index = Math.max(1, Math.min(this.entries.length, Math.round(number) || 1));
     const entry = this.entries[index - 1];
@@ -1497,9 +1907,16 @@ export class PdfSurface extends Component {
     }
     const matches: number[] = [];
     for (const entry of this.entries) {
-      const content = await entry.page.getTextContent();
+      const page = entry.page ?? (await this.ensurePage(entry));
+      if (!page || this.closed || generation !== this.searchGeneration) {
+        return;
+      }
+      const content = await page.getTextContent();
       if (this.closed || generation !== this.searchGeneration) {
         return;
+      }
+      if (!this.nearViewport(entry)) {
+        page.cleanup();
       }
       if (
         content.items
@@ -1569,10 +1986,29 @@ export class PdfSurface extends Component {
     }
     this.loadingTasks.clear();
     this.paintedEntries.clear();
+    this.textLayerEnds?.clear();
+    this.prevSelectionRange = undefined;
     this.activeRender = undefined;
     this.pendingRenders.clear();
     this.root.remove();
     this.native.element.classList.remove('pfs-integrated');
     this.native.element.style.removeProperty('--pfs-embed-height');
+    if (this.nativeEmbedHeight !== undefined) {
+      this.native.element.style.setProperty('height', this.nativeEmbedHeight);
+    }
+  }
+
+  /**
+   * Size an embed to the editor. Set inline (as Obsidian sizes embeds) so no stylesheet
+   * !important is needed; the embed's own inline height comes back when the editor closes.
+   */
+  private setEmbedHeight(height: string): void {
+    const style = this.native.element.style;
+    if (style.getPropertyValue('--pfs-embed-height') === height) {
+      return;
+    }
+    this.nativeEmbedHeight ??= style.getPropertyValue('height');
+    style.setProperty('--pfs-embed-height', height);
+    style.setProperty('height', height);
   }
 }

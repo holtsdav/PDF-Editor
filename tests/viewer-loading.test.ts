@@ -5,9 +5,11 @@ import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { JSDOM } from 'jsdom';
 import { PDFDocument } from 'pdf-lib';
 import { getDocument } from 'pdfjs-dist/legacy/build/pdf.mjs';
+import { installObsidianDom } from './fixtures/obsidian-dom.ts';
 
 // Exercise actual discovery and startup against DOM, deferring PDF/session I/O.
 const host = `
+  export const Platform = { isMacOS: false };
   export class Component {
     cleanups = []; registerEvent() {} register(fn) { this.cleanups.push(fn); }
     registerDomEvent(el, name, fn, options) { el.addEventListener(name, fn, options); this.register(() => el.removeEventListener(name, fn, options)); }
@@ -173,8 +175,13 @@ test('gesture zoom anchors the actual PDF point through quarter turns, app scale
           surface.zoomAt(0.8, x, y);
           assert.equal(surface.zoomButton.textContent, '100%');
           surface.zoomAt(0.5, x, y);
+          // Narrower than the view: centred sideways (no side margin), still anchored vertically.
           const smaller = point();
-          assert(Math.hypot(before[0]! - smaller[0]!, before[1]! - smaller[1]!) < 1e-8);
+          const screenVertical = rotation % 180 === 90 ? 0 : 1;
+          assert(Math.abs(before[screenVertical]! - smaller[screenVertical]!) < 1e-8);
+          assert.equal(stack.style.minWidth, '');
+          const page = div.getBoundingClientRect();
+          assert(Math.abs(page.left + page.width / 2 - (40 + 320 * hostScale)) < 1e-6);
           // Fit width can keep the viewport unchanged while removing the gesture's anchor margins.
           const fitScale = 608 / proxy.getViewport({ scale: 1, rotation }).width;
           surface.zoomAt(fitScale / surface.scale, x, y);
@@ -196,6 +203,20 @@ test('gesture zoom anchors the actual PDF point through quarter turns, app scale
           surface.scale = 'width';
           surface.layout();
           assert.equal(surface.zoomButton.textContent, 'Fit width');
+          // The + button zooms about the centre of the view: what was in the middle stays there.
+          const centre = () => {
+            const r = div.getBoundingClientRect();
+            const v = entry.native.viewport;
+            return v.convertToPdfPoint(
+              ((40 + 320 * hostScale - r.left) * v.width) / r.width,
+              ((80 + 200 * hostScale - r.top) * v.height) / r.height,
+            );
+          };
+          scroller.scrollTop = topPadding() + 100;
+          const middle = centre();
+          (surface as { zoom(delta: number): void }).zoom(0.5);
+          const zoomed = centre();
+          assert(Math.hypot(middle[0]! - zoomed[0]!, middle[1]! - zoomed[1]!) < 1e-6);
         } finally {
           f.dom.window.close();
         }
@@ -209,6 +230,7 @@ test('gesture zoom anchors the actual PDF point through quarter turns, app scale
 /** Provide a disposable native-host DOM and workspace events without performing session I/O. */
 function fixture() {
   const dom = new JSDOM('<body><main></main></body>', { pretendToBeVisual: true });
+  installObsidianDom(dom.window);
   const doc = dom.window.document;
   Object.assign(dom.window.HTMLElement.prototype, {
     createEl(
@@ -310,6 +332,7 @@ test('host insertion is discovered before the next paint; editor updates are ign
 test('new pop-out documents are observed and closing one disconnects its observer', async () => {
   const f = fixture();
   const popout = new JSDOM('<body></body>');
+  installObsidianDom(popout.window);
   let calls = 0;
   const stop = watchNativePdfs(f.app, () => {
     calls++;
@@ -844,5 +867,168 @@ test('released pages remain released after failed or stale renders and still can
     } finally {
       f.dom.window.close();
     }
+  }
+});
+
+test('left and right arrow keys turn whole pages without stealing typing or object nudging', () => {
+  const f = fixture();
+  const doc = f.doc;
+  const leaf = doc.createElement('div');
+  leaf.className = 'workspace-leaf mod-active';
+  const host = doc.createElement('div');
+  const root = doc.createElement('div');
+  const scroller = doc.createElement('div');
+  root.append(scroller);
+  host.append(root);
+  leaf.append(host);
+  doc.body.append(leaf);
+  const entries = Array.from({ length: 5 }, (_, index) => {
+    const div = doc.createElement('div');
+    Object.defineProperty(div, 'offsetTop', { value: index * 1000 });
+    return { native: { div, number: index + 1 } };
+  });
+  const surface = Object.assign(Object.create(PdfSurface.prototype), {
+    root,
+    scroller,
+    entries,
+    currentPage: 2,
+    native: { element: host },
+    pointerInside: false,
+    updateLineButton() {},
+  }) as { pageKey(event: KeyboardEvent): boolean; currentPage: number; pointerInside: boolean };
+  const key = (target: EventTarget, init: KeyboardEventInit) => {
+    const event = new f.dom.window.KeyboardEvent('keydown', {
+      bubbles: true,
+      cancelable: true,
+      ...init,
+    });
+    Object.defineProperty(event, 'target', { value: target });
+    return { handled: surface.pageKey(event), event };
+  };
+  // Focus on the page (body) in the active PDF tab: whole pages.
+  assert.equal(key(doc.body, { key: 'ArrowRight' }).handled, true);
+  assert.equal(surface.currentPage, 3);
+  assert.equal(scroller.scrollTop, 2000);
+  assert.equal(key(doc.body, { key: 'ArrowLeft' }).handled, true);
+  assert.equal(surface.currentPage, 2);
+  // Bounded at the first and last page.
+  key(doc.body, { key: 'ArrowLeft' });
+  key(doc.body, { key: 'ArrowLeft' });
+  assert.equal(surface.currentPage, 1);
+  // Typing in a text box, comment or select keeps the caret keys.
+  for (const tag of ['textarea', 'input', 'select']) {
+    const field = doc.createElement(tag);
+    root.append(field);
+    assert.equal(key(field, { key: 'ArrowRight' }).handled, false, tag);
+  }
+  // A selected box or drawing already moved by the key: not a page turn.
+  const nudged = new f.dom.window.KeyboardEvent('keydown', { key: 'ArrowRight', cancelable: true });
+  nudged.preventDefault();
+  Object.defineProperty(nudged, 'target', { value: doc.body });
+  assert.equal(surface.pageKey(nudged), false);
+  // Modified keys stay with Obsidian (Alt+Left is "back").
+  assert.equal(key(doc.body, { key: 'ArrowLeft', altKey: true }).handled, false);
+  assert.equal(key(doc.body, { key: 'ArrowRight', shiftKey: true }).handled, false);
+  assert.equal(surface.currentPage, 1);
+  // Another tab is active and nothing in this viewer was clicked: ignore.
+  leaf.classList.remove('mod-active');
+  assert.equal(key(doc.body, { key: 'ArrowRight' }).handled, false);
+  surface.pointerInside = true;
+  assert.equal(key(doc.body, { key: 'ArrowRight' }).handled, true);
+  // An embedded PDF in a note needs a click inside it first.
+  host.classList.add('pdf-embed');
+  leaf.classList.add('mod-active');
+  surface.pointerInside = false;
+  assert.equal(key(doc.body, { key: 'ArrowRight' }).handled, false);
+  f.dom.window.close();
+});
+
+test('multi-page open builds all shells from snapshot metadata while loading only the initial page eagerly', async () => {
+  const f = fixture();
+  const doc = f.doc;
+  const pdf = await PDFDocument.create();
+  for (let i = 0; i < 6; i++) {
+    pdf.addPage([600, 800]);
+  }
+  const bytes = await pdf.save();
+  const requested: number[] = [];
+  const task = getDocument({ data: bytes.slice() });
+  try {
+    const realPdf = await task.promise;
+    const proxyPdf = {
+      numPages: realPdf.numPages,
+      getPage: async (number: number) => {
+        requested.push(number);
+        return realPdf.getPage(number);
+      },
+    };
+    const root = doc.createElement('div');
+    const scroller = doc.createElement('div');
+    const stack = doc.createElement('div');
+    scroller.append(stack);
+    root.append(scroller);
+    doc.body.append(root);
+    Object.defineProperties(scroller, {
+      clientWidth: { value: 640 },
+      offsetWidth: { value: 640 },
+      clientHeight: { value: 400 },
+    });
+    const surface = Object.assign(Object.create(PdfSurface.prototype), {
+      root,
+      native: { element: doc.createElement('div'), initialPage: 1 },
+      scroller,
+      stack,
+      message: doc.createElement('div'),
+      count: doc.createElement('span'),
+      pageInput: doc.createElement('input'),
+      zoomButton: doc.createElement('button'),
+      entries: [],
+      paintedEntries: new Set(),
+      pendingRenders: new Map(),
+      loadingTasks: new Set(),
+      scannedEntries: new Set(),
+      textLayerEnds: new Map(),
+      currentPage: 1,
+      rotation: 0,
+      scale: 'width',
+      epoch: -1,
+      generation: 0,
+      searchGeneration: 0,
+      closed: false,
+      session: {
+        renderEpoch: 0,
+        renderBytes: async () => bytes.slice(),
+        snapshot: {
+          pages: Array.from({ length: 6 }, () => [0, 0, 600, 800]),
+          pageRotations: [0, 0, 0, 0, 0, 0],
+        },
+      },
+      library: {
+        getDocument: () => ({
+          promise: Promise.resolve(proxyPdf),
+          destroy: async () => {},
+        }),
+      },
+      cancelLineScan() {},
+      clearSuggestions() {},
+      refreshSuggestions() {},
+      requestVisible() {},
+      queueFloatingToolbar() {},
+    }) as {
+      loadDocument(): Promise<void>;
+      ensurePage(entry: unknown): Promise<unknown>;
+      entries: { page?: unknown; native: { number: number; viewport: { width: number } } }[];
+    };
+    await surface.loadDocument();
+    assert.equal(surface.entries.length, 6);
+    assert.deepEqual(requested, [1], 'only the initial page should be fetched eagerly');
+    assert.equal(surface.entries[4]!.page, undefined);
+    assert(surface.entries[4]!.native.viewport.width > 0);
+    await surface.ensurePage(surface.entries[4]!);
+    assert.deepEqual(requested, [1, 5], 'distant pages load on demand');
+    assert.ok(surface.entries[4]!.page);
+  } finally {
+    await task.destroy();
+    f.dom.window.close();
   }
 });

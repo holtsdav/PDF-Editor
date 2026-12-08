@@ -35,7 +35,7 @@ export async function migrateRecovery(
     if (!(await store.exists(LEGACY_BACKUP_ROOT))) {
       return;
     }
-    target = `${root}/legacy-${globalThis.crypto.randomUUID()}`;
+    target = `${root}/legacy-${crypto.randomUUID()}`;
     await store.write(receipt, JSON.stringify({ target }));
   }
   if (!(await store.exists(target))) {

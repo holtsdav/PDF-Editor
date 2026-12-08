@@ -8,6 +8,7 @@ import { loadToolPreferences } from './tool-preferences.ts';
 import type { ToolPreferences } from './tool-preferences';
 import { migrateRecovery } from './recovery-migration.ts';
 import { DraftJournal } from './draft-journal.ts';
+import { releaseImages } from './image-engine.ts';
 
 export function arrayBuffer(bytes: Uint8Array): ArrayBuffer {
   return bytes.slice().buffer;
@@ -109,11 +110,19 @@ export class VaultSessions {
           this.sessions.get(file) === pending
         ) {
           this.sessions.delete(file);
+          if (!this.sessions.size) {
+            releaseImages();
+          }
         }
       } catch {
         /* Keep failed or conflicted sessions available for recovery. */
       }
     };
+  }
+
+  /** The session already open for a file, without opening one. */
+  peek(file: TFile): Promise<TextSession> | undefined {
+    return this.sessions.get(file);
   }
 
   get(file: TFile): Promise<TextSession> {
@@ -276,7 +285,7 @@ export class VaultSessions {
     const folder = file.path.slice(0, file.path.lastIndexOf('/') + 1);
     let path: string;
     do {
-      path = `${folder}${file.basename} recovered ${globalThis.crypto.randomUUID().slice(0, 8)}.pdf`;
+      path = `${folder}${file.basename} recovered ${crypto.randomUUID().slice(0, 8)}.pdf`;
     } while (this.app.vault.getAbstractFileByPath(path));
     const created = await this.app.vault.createBinary(path, arrayBuffer(draft.bytes));
     try {

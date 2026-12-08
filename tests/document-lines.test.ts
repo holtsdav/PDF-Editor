@@ -6,6 +6,7 @@ import { JSDOM } from 'jsdom';
 import { OPS } from 'pdfjs-dist/legacy/build/pdf.mjs';
 import type { OperatorList } from '../src/compat/pdf-artifacts.ts';
 import type { Rect } from '../src/pdf/text-engine.ts';
+import { installObsidianDom } from './fixtures/obsidian-dom.ts';
 
 // Exercise the production scan lifecycle and suggestion handlers, mocking only
 // the host and raster renderer. This requires no bundled fixture dependencies.
@@ -30,7 +31,7 @@ const bundle = await build({
             args.path === 'editor'
               ? 'export class TextEditor {}'
               : `
-    export class Component {} export class Scope {} export class Menu {} export class Modal {} export class Notice {}
+    export const Platform = { isMacOS: false }; export class Component {} export class Scope {} export class Menu {} export class Modal {} export class Notice {}
     export class TFile {} export class App {} export const loadPdfJs = () => {};
     export const setIcon = () => {}; export const setTooltip = (el, text) => el.setAttribute('aria-label', text);
   `,
@@ -73,6 +74,7 @@ interface Harness {
 }
 function fixture(lines = [1, 2, 0, 1]) {
   const dom = new JSDOM('<body><div id="root"></div><div id="message"></div></body>');
+  installObsidianDom(dom.window);
   const doc = dom.window.document;
   const root = doc.querySelector<HTMLElement>('#root')!;
   let active = 0;
@@ -287,6 +289,7 @@ test('floating PDF controls and editing tools stay together without flickering a
   const dom = new JSDOM(
     '<body><div id="pane" class="view-content"><div id="note" class="cm-scroller"><div id="wrapper"><div id="host"><div id="pdf"><div id="nav"></div><div id="tools"></div><div id="spacer" hidden></div><div id="search" hidden></div><div id="message"></div></div></div></div></div></div></body>',
   );
+  installObsidianDom(dom.window);
   try {
     const doc = dom.window.document;
     const pane = doc.querySelector<HTMLElement>('#pane')!;
@@ -428,6 +431,7 @@ test('floating PDF controls and editing tools stay together without flickering a
 });
 test('a page scrolled away during text loading renders text and valid links on return despite malformed annotations', async () => {
   const dom = new JSDOM('<body><div id="root"><div id="page"></div></div></body>');
+  installObsidianDom(dom.window);
   try {
     const doc = dom.window.document;
     const div = doc.querySelector<HTMLElement>('#page')!;

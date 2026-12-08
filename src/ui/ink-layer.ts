@@ -1,3 +1,4 @@
+import { setAttr } from './dom';
 import { Component } from 'obsidian';
 import type { NativePage } from '../compat/native-pdf';
 import { strokeBounds } from '../pdf/ink-engine';
@@ -15,7 +16,7 @@ import type { RecognizedShape } from '../pdf/ink-assist';
 import { HeldShape } from '../pdf/held-shape';
 import { labelSvgOverlay } from './overlay-label';
 
-export type EditorTool = 'select' | 'text' | 'marker' | 'scribble' | 'eraser';
+export type EditorTool = 'select' | 'text' | 'marker' | 'scribble' | 'eraser' | 'note' | 'shape';
 interface InkOptions {
   tool(): EditorTool;
   width(kind: InkKind): number;
@@ -112,7 +113,7 @@ export class InkLayer extends Component {
     this.hint.hidden = true;
     // Live Preview can consume shortcuts before they reach a focused SVG group.
     // Keep one keyboard target per page, regardless of the number of strokes.
-    this.shortcutProxy = doc.createElement('textarea');
+    this.shortcutProxy = doc.win.createEl('textarea');
     this.shortcutProxy.className = 'pdf-form-studio-shortcut-proxy';
     this.shortcutProxy.readOnly = true;
     this.shortcutProxy.tabIndex = -1;
@@ -253,7 +254,7 @@ export class InkLayer extends Component {
         this.controls.delete(id);
       }
     }
-    this.svg.setAttribute('viewBox', `0 0 ${page.viewport.width} ${page.viewport.height}`);
+    setAttr(this.svg, 'viewBox', `0 0 ${page.viewport.width} ${page.viewport.height}`);
     const viewportKey = `${page.viewport.width}:${page.viewport.height}:${page.viewport.rotation}:${page.viewport.scale}`;
     const selectedId = this.options.selected();
     const selectTool =

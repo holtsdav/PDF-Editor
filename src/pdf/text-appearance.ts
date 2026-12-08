@@ -75,7 +75,7 @@ export const multilineAppearance: AppearanceProviderFor<PDFTextField> = (field, 
     });
   });
   const color = rgb(...defaultColor(field.acroField.getDefaultAppearance() ?? ''));
-  const appearance = `${setFillingRgbColor(color.red, color.green, color.blue)}\n${setFontAndSize(font.name, size)}`;
+  const appearance = `${setFillingRgbColor(color.red, color.green, color.blue).toString()}\n${setFontAndSize(font.name, size).toString()}`;
   field.acroField.setDefaultAppearance(appearance);
   widget.setDefaultAppearance(appearance);
   return [

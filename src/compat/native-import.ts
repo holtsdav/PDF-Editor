@@ -18,10 +18,16 @@ interface NativeAttachment {
   extension?: string;
   data?: Promise<NativeImportBytes>;
 }
+/** Obsidian versions differ in whether these calls return a promise. */
+function thenable(value: unknown): value is PromiseLike<unknown> {
+  return !!value && typeof (value as { then?: unknown }).then === 'function';
+}
+
 interface ClipboardManager {
   info: MarkdownView | MarkdownFileInfo;
-  insertFiles(items: NativeAttachment[]): Promise<void>;
-  insertAttachmentEmbed(file: TFile, trailing?: boolean): void;
+  // Properties, not methods: the originals are kept and called with .call(manager).
+  insertFiles: (this: ClipboardManager, items: NativeAttachment[]) => Promise<void>;
+  insertAttachmentEmbed: (this: ClipboardManager, file: TFile, trailing?: boolean) => void;
 }
 type AttachmentSaver = (
   name: string,
@@ -56,7 +62,7 @@ export function observeNativePdfImports<S>(app: App, options: NativeImportOption
     const ticket = buffers.get(bytes);
     if (ticket && !ticket.claimed && !ticket.cancelled && active()) {
       ticket.claimed = true;
-      if (!result || typeof result.then !== 'function') {
+      if (!thenable(result)) {
         ticket.cancelled = true;
         options.skipped();
         return result;
@@ -75,7 +81,13 @@ export function observeNativePdfImports<S>(app: App, options: NativeImportOption
     return result;
   };
   host.saveAttachment = save;
-  const drop = app.workspace.on('editor-drop', (event, editor, info) => {
+  // Observe PDF drops only: Obsidian still performs the import, so this handler must not
+  // call preventDefault() (that would cancel the drop it follows up on).
+  const observeDrop = (
+    event: DragEvent,
+    editor: Editor,
+    info: MarkdownView | MarkdownFileInfo,
+  ): void => {
     if (!active() || event.defaultPrevented || !event.dataTransfer || contexts.size >= 8) {
       return;
     }
@@ -259,7 +271,7 @@ export function observeNativePdfImports<S>(app: App, options: NativeImportOption
           .catch(() => {});
       }
       const result = insertFiles.call(this, items);
-      if (result && typeof result.then === 'function') {
+      if (thenable(result)) {
         void result.then(dispose, dispose);
       } else {
         dispose();
@@ -276,7 +288,8 @@ export function observeNativePdfImports<S>(app: App, options: NativeImportOption
         dispose();
       }
     });
-  });
+  };
+  const drop = app.workspace.on('editor-drop', observeDrop);
   return () => {
     closed = true;
     app.workspace.offref(drop);

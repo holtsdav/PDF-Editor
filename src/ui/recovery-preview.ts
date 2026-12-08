@@ -10,19 +10,19 @@ interface Page {
     viewport: { width: number; height: number };
   }): RenderTask;
 }
-interface Document {
+interface PreviewDocument {
   numPages: number;
   getPage(page: number): Promise<Page>;
 }
 interface LoadingTask {
-  promise: Promise<Document>;
+  promise: Promise<PreviewDocument>;
   destroy(): Promise<void>;
 }
 interface Library {
   getDocument(options: {
     data: Uint8Array;
     isEvalSupported: boolean;
-    ownerDocument: globalThis.Document;
+    ownerDocument: Document;
   }): LoadingTask;
 }
 
@@ -48,7 +48,7 @@ export class RecoveryPreview extends Modal {
     });
   }
   private async openPreview(): Promise<void> {
-    const [bytes, raw] = await Promise.all([this.read(), loadPdfJs()]);
+    const [bytes, raw] = await Promise.all([this.read(), loadPdfJs() as Promise<unknown>]);
     if (this.closed) {
       return;
     }

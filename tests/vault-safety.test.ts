@@ -7,6 +7,8 @@ import { VaultSessions } from '../src/pdf/vault-sessions.ts';
 import { hash } from '../src/pdf/recovery.ts';
 import type { BackupRecord } from '../src/pdf/recovery.ts';
 import { readTextPdf } from '../src/pdf/text-engine.ts';
+import { storedImage } from '../src/pdf/image-engine.ts';
+import { png } from './fixtures/pictures.ts';
 
 const font = new Uint8Array(
   await readFile(new URL('../assets/fonts/NotoSans-Regular.ttf', import.meta.url)),
@@ -257,10 +259,15 @@ test('the last closing view flushes and evicts clean sessions while other views 
   session.setValue('Answer', 'Last close');
   await releaseA();
   assert((await v.sessions.get(v.file)) === session);
+  const picture = session.addImage({ page: 1, box: [10, 10, 40, 40], bytes: png() });
+  assert.ok(storedImage(picture.source));
   await releaseB();
+  // Picture bytes are released with the last session; the saved PDF still has them.
+  assert.equal(storedImage(picture.source), undefined);
   const reopened = await v.sessions.get(v.file);
   assert(reopened !== session);
   assert.equal(reopened.snapshot.fields[0]!.value, 'Last close');
+  assert.equal(reopened.snapshot.images!.length, 1);
   const releaseFailed = v.sessions.retain(v.file);
   reopened.setValue('Answer', 'Unsupported 😀');
   await releaseFailed();
