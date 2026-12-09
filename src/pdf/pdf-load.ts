@@ -289,12 +289,16 @@ function sliceUnlengthedStream(
 ): Uint8Array | undefined {
   let pos = dataStart;
   while (pos <= bytes.length - 9) {
-    if (matchesAscii(bytes, pos, 'endstream')) {
+    if (
+      matchesAscii(bytes, pos, 'endstream') &&
+      isPdfTokenBoundary(bytes[pos - 1]) &&
+      isPdfTokenBoundary(bytes[pos + 9])
+    ) {
       break;
     }
     pos++;
   }
-  if (pos > bytes.length - 9 || !isPdfTokenBoundary(bytes[pos + 9])) {
+  if (pos > bytes.length - 9) {
     return undefined;
   }
   const afterEndstream = skipPdfSpaceAndComments(bytes, pos + 9, bytes.length - (pos + 9));
@@ -1208,7 +1212,7 @@ function readTrailingFooter(
 /** Distinguish a terminal footer from an earlier revision's footer. */
 function readPdfFooter(
   bytes: Uint8Array,
-): { offset: number } | { repairAfter?: number; earlierOffset?: number } {
+): { offset: number } | { repairAfter?: number; earlierOffset?: number; structuredTail?: true } {
   const trailing = readTrailingFooter(bytes);
   if (trailing.kind === 'offset') {
     return { offset: trailing.offset };
@@ -1238,7 +1242,10 @@ function readPdfFooter(
     // Plain junk after the last footer may fall back to that footer; a later update may not.
     const tail = decoder.decode(bytes.subarray(after));
     const plainTail = !/\b(?:\d+\s+\d+\s+obj|xref|trailer)\b/.test(tail);
-    return { repairAfter: lastEof, ...(offset >= 1 && plainTail ? { earlierOffset: offset } : {}) };
+    if (!plainTail) {
+      return { repairAfter: lastEof, structuredTail: true };
+    }
+    return { repairAfter: lastEof, ...(offset >= 1 ? { earlierOffset: offset } : {}) };
   }
   if (offset < 1) {
     throw new Error('Invalid PDF cross-reference offset.');
@@ -3722,8 +3729,10 @@ export async function loadPdfDocument(bytes: Uint8Array): Promise<PDFDocument> {
   const header = findPdfHeader(bytes);
   const attempts: (() => Promise<PDFDocument>)[] = [];
   let firstError: unknown;
+  let structuredTail = false;
   try {
     const footer = readPdfFooter(bytes);
+    structuredTail = 'structuredTail' in footer;
     if ('offset' in footer) {
       attempts.push(() => loadDeclaredIndex(bytes, footer.offset, header));
     } else if (footer.repairAfter !== undefined) {
@@ -3736,7 +3745,10 @@ export async function loadPdfDocument(bytes: Uint8Array): Promise<PDFDocument> {
   } catch (error) {
     firstError = error;
   }
-  attempts.push(() => loadRepairDocument(bytes));
+  // Objects appended after the last footer must come from that segment, never an older index.
+  if (!structuredTail) {
+    attempts.push(() => loadRepairDocument(bytes));
+  }
   for (const attempt of attempts) {
     try {
       return await attempt();

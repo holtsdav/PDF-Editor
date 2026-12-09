@@ -834,6 +834,10 @@ test('damaged footers rebuild the index and keep values without writing', async 
     assert.equal(file.writes(), 0, label);
     assert.deepEqual(file.originals, [], label);
   }
+  // An object appended after the footer without a new index never loads the older revision.
+  const appendedObject = memory(append(base, '\n99 0 obj\n<< /Note (newer) >>\nendobj\n'));
+  await assert.rejects(TextSession.open(appendedObject.store, font), /cross-reference offset/);
+  assert.equal(appendedObject.writes(), 0);
 });
 
 test('a hybrid preamble resolves the base selected by its classic entries', async () => {
@@ -2044,14 +2048,19 @@ test('indexed streams without /Length recover only at an unambiguous object boun
       `trailer\n<< /Size ${size} /Root 1 0 R >>\nstartxref\n${pos}\n%%EOF\n`,
     ]);
   };
-  for (const trailingObject of [true, false]) {
-    const file = memory(indexed(cleanPayload, trailingObject));
+  const tokenLike = `(endstreamExample) Tj\n${cleanPayload}`;
+  for (const [payload, trailingObject] of [
+    [cleanPayload, true],
+    [cleanPayload, false],
+    [tokenLike, true],
+  ] as const) {
+    const file = memory(indexed(payload, trailingObject));
     const session = await TextSession.open(file.store, font);
     await session.save();
     const saved = await loadPdfDocument(file.bytes());
     const contents = saved.getPage(0).node.Contents();
     assert.ok(contents instanceof PDFRawStream);
-    assert.equal(decoder.decode(contents.contents), cleanPayload);
+    assert.equal(decoder.decode(contents.contents), payload);
   }
   const embedded = memory(indexed(fakeEndobjPayload, true));
   await assert.rejects(TextSession.open(embedded.store, font), /Invalid PDF stream length/);
