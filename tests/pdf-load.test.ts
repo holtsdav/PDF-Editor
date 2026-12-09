@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { deflateSync } from 'node:zlib';
-import { PDFDocument, PDFName } from 'pdf-lib';
+import { PDFDocument, PDFName, PDFRawStream } from 'pdf-lib';
 import { getDocument } from 'pdfjs-dist/legacy/build/pdf.mjs';
 import { loadPdfDocument } from '../src/pdf/pdf-load.ts';
 import { TextSession } from '../src/pdf/text-session.ts';
@@ -766,14 +766,12 @@ test('ambiguous hybrid preamble offsets reject without writing', async () => {
 
 test('indexes reject object and table offsets in names or comments', async () => {
   const { base, baseOffset, contents, rootRef, size } = await classicFixture();
-  // Leading name delimiters (`/`) and comment prefixes (`%`) before `xref` or `N G obj` reject.
-  for (const [marker, expected] of [
-    ['/xref', /cross-reference offset/],
-    ['% xref', /cross-reference offset/],
-  ] as const) {
-    const markerBytes = append(base, `\n${marker}\nstartxref\n${base.length + 2}\n%%EOF\n`);
-    await assert.rejects(loadPdfDocument(markerBytes), expected);
-  }
+  // A footer aimed at a commented `xref` is not an index; the intact objects are rebuilt.
+  // An unplaceable top-level `/xref` token still rejects, as do offsets to `N G obj` text.
+  const marked = (marker: string) =>
+    loadPdfDocument(append(base, `\n${marker}\nstartxref\n${base.length + 2}\n%%EOF\n`));
+  assert.equal((await marked('% xref')).getPageCount(), 1);
+  await assert.rejects(marked('/xref'), /cross-reference offset/);
   const delimObjOffset = base.length + 2;
   const slashObj = append(
     base,
@@ -796,12 +794,9 @@ test('indexes reject object and table offsets in names or comments', async () =>
   );
   await assert.rejects(loadPdfDocument(commentObj), /object index does not match/);
 
-  // Commented-out `xref` or `N G obj` preceded by >4,096 spaces on the same `%` line still rejects.
-  const longCommentXref = `%${' '.repeat(4100)}xref\n`;
-  await assert.rejects(
-    loadPdfDocument(append(base, `\n${longCommentXref}startxref\n${base.length + 4102}\n%%EOF\n`)),
-    /cross-reference offset/,
-  );
+  // A commented-out `xref` after >4,096 spaces is still a comment and rebuilds the same way;
+  // a commented-out `N G obj` there still rejects.
+  assert.equal((await marked(`%${' '.repeat(4100)}xref`)).getPageCount(), 1);
   const longCommentObj = `%${' '.repeat(4100)}${contents.objectNumber} 0 obj\n<< /Length 0 >>\nstream\n\nendstream\nendobj\n`;
   const longCommentObjTableOffset = base.length + 1 + longCommentObj.length;
   await assert.rejects(
@@ -815,55 +810,35 @@ test('indexes reject object and table offsets in names or comments', async () =>
   );
 });
 
-test('terminal footer validation rejects trailing text and malformed whitespace', async () => {
+test('damaged footers rebuild the index and keep values without writing', async () => {
   const { base, baseOffset } = await classicFixture();
-  // A malformed footer containing a non-PDF whitespace byte (`0xA0`) or trailing text after
-  // `%%EOF` rejects instead of falling back to repair loading, while missing `%%EOF` repairs.
-  const baseFooterPos = decoder.decode(base).lastIndexOf('startxref');
-  const nbspPrefix = encoder.encode('startxref\n1\n');
-  const nbspSuffix = encoder.encode('%%EOF\ntrailing\n');
-  const nbspFooter = new Uint8Array(baseFooterPos + nbspPrefix.length + 1 + nbspSuffix.length);
-  nbspFooter.set(base.subarray(0, baseFooterPos), 0);
-  nbspFooter.set(nbspPrefix, baseFooterPos);
-  nbspFooter[baseFooterPos + nbspPrefix.length] = 0xa0;
-  nbspFooter.set(nbspSuffix, baseFooterPos + nbspPrefix.length + 1);
-  const nbspFile = memory(nbspFooter);
-  await assert.rejects(TextSession.open(nbspFile.store, font), /cross-reference offset/);
-  assert.equal(nbspFile.writes(), 0);
-  assert.deepEqual(nbspFile.originals, []);
-
-  const validTrailingGarbage = append(base, 'trailing-non-whitespace\n');
-  const trailingFile = memory(validTrailingGarbage);
-  await assert.rejects(TextSession.open(trailingFile.store, font), /cross-reference offset/);
-  assert.equal(trailingFile.writes(), 0);
-
-  const strippedEof = append(base.subarray(0, baseFooterPos), 'startxref\n1\n');
-  const repairSession = await TextSession.open(memory(strippedEof).store, font);
-  assert.equal(repairSession.snapshot.fields[0]!.value, 'Initial');
-
-  // Trailing text containing `startxref` after `%%EOF` must reject rather than trigger repair.
-  const trailingStartxrefComment = append(base, '\n% trailing startxref text\n');
-  await assert.rejects(
-    TextSession.open(memory(trailingStartxrefComment).store, font),
-    /cross-reference offset/,
-  );
-
-  // Commented `startxref` with a second `%%EOF` and long trailing comments (>2,048 bytes)
-  // pushing a real footer out of the tail scan both reject instead of repairing.
-  await assert.rejects(
-    loadPdfDocument(append(base, `\n% startxref\n${baseOffset}\n%%EOF\n`)),
-    /cross-reference offset/,
-  );
-  await assert.rejects(
-    loadPdfDocument(append(base, `\n% ${'x'.repeat(2500)}\n`)),
-    /cross-reference offset/,
-  );
-
-  // Long trailing comment (>2,048 bytes) followed by an extra bare `%%EOF` still rejects.
-  await assert.rejects(
-    loadPdfDocument(append(base, `\n% ${'x'.repeat(2500)}\n%%EOF\n`)),
-    /cross-reference offset/,
-  );
+  const footerPos = decoder.decode(base).lastIndexOf('startxref');
+  const body = base.subarray(0, footerPos);
+  const nbsp = append(body, 'startxref\n1\n');
+  const nbspFooter = append(Uint8Array.of(...nbsp, 0xa0), '%%EOF\ntrailing\n');
+  for (const [label, bytes] of [
+    ['non-PDF whitespace', nbspFooter],
+    ['trailing text', append(base, 'trailing-non-whitespace\n')],
+    ['missing %%EOF', append(body, 'startxref\n1\n')],
+    ['commented startxref text', append(base, '\n% trailing startxref text\n')],
+    ['commented xref text', append(base, '\n% xref\n')],
+    ['commented second footer', append(base, `\n% startxref\n${baseOffset}\n%%EOF\n`)],
+    ['long trailing comment', append(base, `\n% ${'x'.repeat(2500)}\n`)],
+    ['long comment and bare %%EOF', append(base, `\n% ${'x'.repeat(2500)}\n%%EOF\n`)],
+    ['wide gap, invalid offset', append(body, `startxref\n9999999\n${' '.repeat(2500)}%%EOF\n`)],
+    ['repeated %%EOF markers', append(base, `\n${'%%EOF\n'.repeat(2000)}`)],
+  ] as const) {
+    const file = memory(bytes);
+    const session = await TextSession.open(file.store, font);
+    assert.equal(session.snapshot.fields[0]!.value, 'Initial', label);
+    await session.saveWhenIdle();
+    assert.equal(file.writes(), 0, label);
+    assert.deepEqual(file.originals, [], label);
+  }
+  // An object appended after the footer without a new index never loads the older revision.
+  const appendedObject = memory(append(base, '\n99 0 obj\n<< /Note (newer) >>\nendobj\n'));
+  await assert.rejects(TextSession.open(appendedObject.store, font), /cross-reference offset/);
+  assert.equal(appendedObject.writes(), 0);
 });
 
 test('a hybrid preamble resolves the base selected by its classic entries', async () => {
@@ -1492,7 +1467,7 @@ test('compressed object streams reject duplicate offsets and empty slots', async
   }
 });
 
-test('wide footer gaps preserve valid offsets and reject invalid or repeated markers', async () => {
+test('wide footer gaps preserve valid offsets', async () => {
   const { base, baseOffset } = await classicFixture();
   const baseSxPos = decoder.decode(base).lastIndexOf('startxref');
   const wideGapValid = append(
@@ -1505,16 +1480,6 @@ test('wide footer gaps preserve valid offsets and reject invalid or repeated mar
     .promise;
   assert.equal(wideGapPdfjs.numPages, 1);
   await wideGapPdfjs.destroy();
-
-  const wideGapInvalid = append(
-    base.subarray(0, baseSxPos),
-    `startxref\n9999999\n${' '.repeat(2500)}%%EOF\n`,
-  );
-  await assert.rejects(loadPdfDocument(wideGapInvalid), /cross-reference offset/);
-  await assert.rejects(
-    loadPdfDocument(append(base, `\n${'%%EOF\n'.repeat(2000)}`)),
-    /cross-reference offset/,
-  );
 });
 
 test('footer repair ignores markers inside a literal string', async () => {
@@ -1711,10 +1676,8 @@ test('incremental PDFs preserve streams with indirect lengths across footer and 
     assert.equal(hasRectOp(await incSavedPage.getOperatorList()), true);
     await incSavedPdfjs.destroy();
 
-    await assert.rejects(
-      loadPdfDocument(append(incIndirectBytes, 'trailing\n')),
-      /cross-reference offset/,
-    );
+    const withJunk = await loadPdfDocument(append(incIndirectBytes, 'trailing\n'));
+    assert.equal(withJunk.getPageCount(), 1);
   }
 });
 
@@ -2063,6 +2026,46 @@ test('footerless stream lengths cannot leave trailing content bytes', async () =
     true,
     true,
   );
+});
+
+test('indexed streams without /Length recover only at an unambiguous object boundary', async () => {
+  const { hdr, o1, o2, o3 } = streamPage;
+  const indexed = (payload: string, trailingObject: boolean) => {
+    const parts = [o1, o2, o3, `4 0 obj\n<< >>\nstream\n${payload}\nendstream\nendobj\n`];
+    if (trailingObject) {
+      parts.push('5 0 obj\n<< /Note (x) >>\nendobj\n');
+    }
+    const offsets: number[] = [];
+    let pos = hdr.length;
+    for (const part of parts) {
+      offsets.push(pos);
+      pos += part.length;
+    }
+    const size = parts.length + 1;
+    return buildByteDoc([
+      hdr,
+      ...parts,
+      `xref\n0 ${size}\n${xrefRow(0, 65535, 'f')}\n${offsets.map((o) => `${xrefRow(o)}\n`).join('')}`,
+      `trailer\n<< /Size ${size} /Root 1 0 R >>\nstartxref\n${pos}\n%%EOF\n`,
+    ]);
+  };
+  const tokenLike = `(endstreamExample) Tj\n${cleanPayload}`;
+  for (const [payload, trailingObject] of [
+    [cleanPayload, true],
+    [cleanPayload, false],
+    [tokenLike, true],
+  ] as const) {
+    const file = memory(indexed(payload, trailingObject));
+    const session = await TextSession.open(file.store, font);
+    await session.save();
+    const saved = await loadPdfDocument(file.bytes());
+    const contents = saved.getPage(0).node.Contents();
+    assert.ok(contents instanceof PDFRawStream);
+    assert.equal(decoder.decode(contents.contents), payload);
+  }
+  const embedded = memory(indexed(fakeEndobjPayload, true));
+  await assert.rejects(TextSession.open(embedded.store, font), /Invalid PDF stream length/);
+  assert.equal(embedded.writes(), 0);
 });
 
 test('repair resolves forward stream lengths throughout a 200-page PDF', async () => {

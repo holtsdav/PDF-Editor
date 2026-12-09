@@ -463,7 +463,7 @@ test('missing classic trailer Size retains repair loading, while explicit invali
   }
 });
 
-test('recognized invalid startxref offsets reject before editing while a missing footer retains repair loading', async () => {
+test('invalid or missing startxref offsets rebuild the index without writing', async () => {
   const pdf = await PDFDocument.create();
   const page = pdf.addPage([600, 800]);
   pdf.addPage([600, 800]);
@@ -512,8 +512,11 @@ test('recognized invalid startxref offsets reject before editing while a missing
     String(catalogOffset),
     String(contentOffset),
   ]) {
+    // Like other readers, a wrong footer offset rebuilds the index from the intact objects.
     const file = memory(withOffset(offset));
-    await assert.rejects(TextSession.open(file.store, font), /cross-reference offset/);
+    const session = await TextSession.open(file.store, font);
+    assert.equal(session.snapshot.fields[0]!.value, 'Original answer');
+    await session.saveWhenIdle();
     assert.equal(file.writes(), 0);
     assert.deepEqual(file.backups, []);
   }
