@@ -1240,7 +1240,7 @@ function readPdfFooter(
     // Repair must find an actual index in the later segment. The old footer
     // alone does not establish that bytes after it are an incremental update.
     // Plain junk after the last footer may fall back to that footer; a later update may not.
-    const tail = decoder.decode(bytes.subarray(after));
+    const tail = decoder.decode(bytes.subarray(after)).replace(/%[^\r\n]*/g, '');
     const plainTail = !/\b(?:\d+\s+\d+\s+obj|xref|trailer)\b/.test(tail);
     if (!plainTail) {
       return { repairAfter: lastEof, structuredTail: true };

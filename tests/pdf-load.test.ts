@@ -821,6 +821,7 @@ test('damaged footers rebuild the index and keep values without writing', async 
     ['trailing text', append(base, 'trailing-non-whitespace\n')],
     ['missing %%EOF', append(body, 'startxref\n1\n')],
     ['commented startxref text', append(base, '\n% trailing startxref text\n')],
+    ['commented xref text', append(base, '\n% xref\n')],
     ['commented second footer', append(base, `\n% startxref\n${baseOffset}\n%%EOF\n`)],
     ['long trailing comment', append(base, `\n% ${'x'.repeat(2500)}\n`)],
     ['long comment and bare %%EOF', append(base, `\n% ${'x'.repeat(2500)}\n%%EOF\n`)],
