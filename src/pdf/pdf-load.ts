@@ -277,6 +277,64 @@ function sliceVerifiedStream(
   return sliceVerifiedStreamWithEnd(bytes, dataStart, length)?.contents;
 }
 
+/**
+ * Recover a stream whose dictionary omits the required `/Length`. Accept it only when the
+ * first `endstream endobj` ends exactly at the next indexed object (or a final section
+ * keyword/EOF), so an embedded terminator cannot silently truncate the payload.
+ */
+function sliceUnlengthedStream(
+  bytes: Uint8Array,
+  dataStart: number,
+  nextIndexedOffset: number | undefined,
+): Uint8Array | undefined {
+  let pos = dataStart;
+  while (pos <= bytes.length - 9) {
+    if (matchesAscii(bytes, pos, 'endstream')) {
+      break;
+    }
+    pos++;
+  }
+  if (pos > bytes.length - 9 || !isPdfTokenBoundary(bytes[pos + 9])) {
+    return undefined;
+  }
+  const afterEndstream = skipPdfSpaceAndComments(bytes, pos + 9, bytes.length - (pos + 9));
+  if (
+    afterEndstream < 0 ||
+    !matchesAscii(bytes, afterEndstream, 'endobj') ||
+    !isPdfTokenBoundary(bytes[afterEndstream + 6])
+  ) {
+    return undefined;
+  }
+  const afterObj = skipPdfSpaceAndComments(
+    bytes,
+    afterEndstream + 6,
+    bytes.length - (afterEndstream + 6),
+  );
+  const boundaryOk =
+    nextIndexedOffset === undefined
+      ? afterObj >= 0 &&
+        isTopLevelPdfBoundary(bytes, afterObj) &&
+        !isIndirectObjectAt(bytes, afterObj)
+      : afterObj === nextIndexedOffset;
+  if (!boundaryOk) {
+    return undefined;
+  }
+  // The end-of-line marker before `endstream` is not part of the data (ISO 32000-1 7.3.8.1).
+  let dataEnd = pos;
+  if (dataEnd > dataStart && bytes[dataEnd - 1] === 10) {
+    dataEnd--;
+  }
+  if (dataEnd > dataStart && bytes[dataEnd - 1] === 13) {
+    dataEnd--;
+  }
+  return bytes.slice(dataStart, dataEnd);
+}
+
+function isIndirectObjectAt(bytes: Uint8Array, offset: number): boolean {
+  const byte = bytes[offset];
+  return byte !== undefined && byte >= 48 && byte <= 57;
+}
+
 function findDictEnd(bytes: Uint8Array, dictStart: number): number {
   let dictDepth = 1;
   let i = dictStart + 2;
@@ -1148,7 +1206,9 @@ function readTrailingFooter(
 }
 
 /** Distinguish a terminal footer from an earlier revision's footer. */
-function readPdfFooter(bytes: Uint8Array): { offset: number } | { repairAfter?: number } {
+function readPdfFooter(
+  bytes: Uint8Array,
+): { offset: number } | { repairAfter?: number; earlierOffset?: number } {
   const trailing = readTrailingFooter(bytes);
   if (trailing.kind === 'offset') {
     return { offset: trailing.offset };
@@ -1175,7 +1235,10 @@ function readPdfFooter(bytes: Uint8Array): { offset: number } | { repairAfter?: 
   if (after < bytes.length) {
     // Repair must find an actual index in the later segment. The old footer
     // alone does not establish that bytes after it are an incremental update.
-    return { repairAfter: lastEof };
+    // Plain junk after the last footer may fall back to that footer; a later update may not.
+    const tail = decoder.decode(bytes.subarray(after));
+    const plainTail = !/\b(?:\d+\s+\d+\s+obj|xref|trailer)\b/.test(tail);
+    return { repairAfter: lastEof, ...(offset >= 1 && plainTail ? { earlierOffset: offset } : {}) };
   }
   if (offset < 1) {
     throw new Error('Invalid PDF cross-reference offset.');
@@ -2184,7 +2247,7 @@ async function loadIndexedObjects(
     lengthRef: PDFRef;
   }[] = [];
 
-  for (const [number, entry] of uncompressed) {
+  for (const [position, [number, entry]] of uncompressed.entries()) {
     if (processed > 0 && processed % 100 === 0) {
       const pause = maybeYield();
       if (pause) {
@@ -2244,6 +2307,18 @@ async function loadIndexedObjects(
             }
             context.assign(PDFRef.of(number, entry.generation), PDFRawStream.of(dict, contents));
             continue;
+          }
+          if (lengthObj === undefined) {
+            const following = uncompressed[position + 1]?.[1].offset;
+            const contents = sliceUnlengthedStream(
+              bytes,
+              streamLoc.dataStart,
+              following === undefined ? undefined : following + baseOffset,
+            );
+            if (contents) {
+              context.assign(PDFRef.of(number, entry.generation), PDFRawStream.of(dict, contents));
+              continue;
+            }
           }
           loaded.parseErrors.set(number, new Error('Invalid PDF stream length.'));
           continue;
@@ -2724,6 +2799,7 @@ async function loadRepairDocument(bytes: Uint8Array, repairAfter = -1): Promise<
     const verifiedStreamEnds = new Map<string, number>();
     const allIntegerCandidates = new Map<string, { offset: number; value: number }[]>();
     let maxStrayOffset = -1;
+    let pendingStrayOffset = -1;
     let hasSeenAnyObject = false;
     let unclosedCount = 0;
     const allProvisionalStreams: {
@@ -2772,6 +2848,15 @@ async function loadRepairDocument(bytes: Uint8Array, repairAfter = -1): Promise<
       }
       pos = next;
       const atBoundary = pos === header.offset || isPdfTokenBoundary(bytes[pos - 1]);
+      if (
+        pendingStrayOffset >= 0 &&
+        atBoundary &&
+        isTopLevelPdfBoundary(bytes, pos) &&
+        !matchesAscii(bytes, pos, 'startxref')
+      ) {
+        maxStrayOffset = Math.max(maxStrayOffset, pendingStrayOffset);
+        pendingStrayOffset = -1;
+      }
 
       if (atBoundary && matchesAscii(bytes, pos, 'xref') && isPdfTokenBoundary(bytes[pos + 4])) {
         hasSeenAnyObject = true;
@@ -2886,8 +2971,11 @@ async function loadRepairDocument(bytes: Uint8Array, repairAfter = -1): Promise<
         if (offStart < 0 || offStart >= bytes.length) {
           break;
         }
-        const sxOff = readAsciiDigits(bytes, bytes[offStart] === 43 ? offStart + 1 : offStart);
-        pos = sxOff ? sxOff.end : offStart;
+        // The footer value is ignored while repairing, so a malformed one is not stray content.
+        pos = offStart;
+        while (pos < bytes.length && !isPdfWhitespace(bytes[pos]) && bytes[pos] !== 37) {
+          pos++;
+        }
         const eofStart = skipPdfSpaceAndComments(bytes, pos, bytes.length - pos);
         if (eofStart >= 0 && matchesAscii(bytes, eofStart, '%%EOF')) {
           pos = eofStart + 5;
@@ -3087,7 +3175,16 @@ async function loadRepairDocument(bytes: Uint8Array, repairAfter = -1): Promise<
       }
 
       if (hasSeenAnyObject) {
-        maxStrayOffset = Math.max(maxStrayOffset, pos);
+        // Junk after the final structure (e.g. bytes appended past %%EOF) cannot hide an object.
+        // Count it once later structure follows, or when it carries stream/object terminators.
+        if (
+          (matchesAscii(bytes, pos, 'endstream') || matchesAscii(bytes, pos, 'endobj')) &&
+          atBoundary
+        ) {
+          maxStrayOffset = Math.max(maxStrayOffset, pos);
+        } else {
+          pendingStrayOffset = Math.max(pendingStrayOffset, pos);
+        }
       }
       pos++;
     }
@@ -3608,12 +3705,49 @@ async function loadDeclaredIndex(
   throw new Error('Invalid PDF cross-reference offset.');
 }
 
-/** Honor declared PDF indexes so obsolete objects and stale offsets cannot resurface. */
+function isRecoverableStructureError(error: unknown): boolean {
+  if (!(error instanceof Error)) {
+    return false;
+  }
+  return !/Encrypted|read only|Invalid PDF header/.test(error.message);
+}
+
+/**
+ * Honor declared PDF indexes so obsolete objects and stale offsets cannot resurface. When the
+ * footer or declared index is unusable, fall back like other readers: first to the last
+ * well-formed footer before trailing bytes, then to an index rebuilt from the object bodies.
+ * The repair scan keeps its own rejections for ambiguous streams and unplaceable content.
+ */
 export async function loadPdfDocument(bytes: Uint8Array): Promise<PDFDocument> {
-  const footer = readPdfFooter(bytes);
-  return 'offset' in footer
-    ? loadDeclaredIndex(bytes, footer.offset, findPdfHeader(bytes))
-    : loadRepairDocument(bytes, footer.repairAfter);
+  const header = findPdfHeader(bytes);
+  const attempts: (() => Promise<PDFDocument>)[] = [];
+  let firstError: unknown;
+  try {
+    const footer = readPdfFooter(bytes);
+    if ('offset' in footer) {
+      attempts.push(() => loadDeclaredIndex(bytes, footer.offset, header));
+    } else if (footer.repairAfter !== undefined) {
+      attempts.push(() => loadRepairDocument(bytes, footer.repairAfter));
+      if (footer.earlierOffset !== undefined) {
+        const earlier = footer.earlierOffset;
+        attempts.push(() => loadDeclaredIndex(bytes, earlier, header));
+      }
+    }
+  } catch (error) {
+    firstError = error;
+  }
+  attempts.push(() => loadRepairDocument(bytes));
+  for (const attempt of attempts) {
+    try {
+      return await attempt();
+    } catch (error) {
+      if (!isRecoverableStructureError(error)) {
+        throw error;
+      }
+      firstError ??= error;
+    }
+  }
+  throw firstError;
 }
 
 /** Keep obsolete compressed payloads opaque on later saves without changing their bytes. */
